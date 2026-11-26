@@ -19,17 +19,23 @@ const API_CONFIG = {
     'customer_type',
     'product_category',
     'province',
+    'district',
     'zone',
     'truck_type',
     'fwd_agent_desc',
+    'ship_to_party',
     'ship_to_desc',
+    'total_trips',
     'avg_trip_week',
+    'avg_trip_day',
     'avg_off_peak',
     'avg_peak',
     'pct_brf_outside',
     'brf_outside_route',
     'pct_boonrawd',
     'pct_own',
+    'pallets_return',
+    'pct_op',
     'pct_total',
     'dest_lat',
     'dest_lng',
@@ -83,41 +89,22 @@ export async function fetchNewRouteSheet(limit = null) {
         return window.globalRouteSheetData;
       }
 
-      const CACHE_KEY = 'cache_routes_data';
-      const storedData = sessionStorage.getItem(CACHE_KEY);
-      if (storedData) {
-        try {
-          const parsed = JSON.parse(storedData);
-          if (parsed && parsed.length > 0) {
-            console.log(`[API] ✅ Loaded from SessionStorage (${parsed.length} rows)`);
-            window.globalRouteSheetData = parsed;
-            console.timeEnd('[API] ⏱️ fetchNewRouteSheet Duration');
-            return parsed;
-          }
-        } catch (e) {
-          sessionStorage.removeItem(CACHE_KEY);
-        }
-      }
-
       console.log('[API] 📡 Fetching fresh data from Supabase...');
       if (limit && typeof limit === 'number') {
-        // 💡 เรียกใช้ผ่าน .rpc พร้อมส่งพารามิเตอร์ p_limit
         const { data, error } = await supabase.rpc(API_CONFIG.TABLES.ROUTES_VIEW, { p_limit: limit, p_offset: 0 });
-
         if (error) throw error;
         window.globalRouteSheetData = data || [];
+        console.timeEnd('[API] ⏱️ fetchNewRouteSheet Duration');
         return window.globalRouteSheetData;
       }
 
-      const step = API_CONFIG.BATCH_SIZE || 50000;
+      const step = 15000;
       let combinedData = [];
       let from = 0;
       let hasMore = true;
 
       while (hasMore) {
-        // 💡 เรียกใช้ผ่าน .rpc พร้อมส่ง p_limit และ p_offset สำหรับแบ่ง Batch
         const { data, error } = await supabase.rpc(API_CONFIG.TABLES.ROUTES_VIEW, { p_limit: step, p_offset: from });
-
         if (error) throw error;
 
         if (data && data.length > 0) {
@@ -125,7 +112,7 @@ export async function fetchNewRouteSheet(limit = null) {
           if (data.length < step) {
             hasMore = false;
           } else {
-            from += step;
+            from += data.length;
           }
         } else {
           hasMore = false;
@@ -133,13 +120,6 @@ export async function fetchNewRouteSheet(limit = null) {
       }
 
       console.log(`[API] ✅ DB Fetch Complete. Total: ${combinedData.length} rows.`);
-
-      try {
-        sessionStorage.setItem(CACHE_KEY, JSON.stringify(combinedData));
-      } catch (err) {
-        console.warn('[API] ⚠️ SessionStorage quota exceeded.');
-      }
-
       window.globalRouteSheetData = combinedData;
       console.timeEnd('[API] ⏱️ fetchNewRouteSheet Duration');
       return combinedData;
@@ -311,7 +291,7 @@ export async function fetchRouteDailyTransactions() {
   inFlightTrendFetchPromise = (async () => {
     try {
       console.log('[API] 📈 Fetching historical trend data from Supabase...');
-      const step = 50000;
+      const step = 10000; // ลดจาก 50000 เพื่อป้องกัน 500 Statement Timeout บน mv_route_daily_compact
       const combinedData = [];
       let from = 0;
       let hasMore = true;
@@ -325,7 +305,6 @@ export async function fetchRouteDailyTransactions() {
           ? 'row_match_key,transaction_date,actual_trips'
           : 'origin,customer_name,customer_type,product_category,province,zone,truck_type,fwd_agent_desc,ship_to_desc,transaction_date,actual_trips';
 
-        // 💡 บังคับ .order('id') เสมอ เพื่อให้การดึงทีละหน้า (Pagination) ไม่เกิดข้อมูลเบิ้ลหรือตกหล่น
         const { data, error } = await supabase
           .from(targetRelation)
           .select(targetColumns)
@@ -333,7 +312,7 @@ export async function fetchRouteDailyTransactions() {
           .range(from, to);
 
         if (error && useCompactView) {
-          console.warn('[API] ⚠️ mv_route_daily_compact not found, falling back to raw table...');
+          console.warn('[API] ⚠️ mv_route_daily_compact fallback:', error.message);
           useCompactView = false;
           from = 0;
           combinedData.length = 0;

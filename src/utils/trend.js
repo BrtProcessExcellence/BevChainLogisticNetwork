@@ -258,16 +258,28 @@ export function getFlatTrendBaseline(values) {
   return values.map((value) => (value === null ? null : average));
 }
 
-export function summarizeActualPeriods(values) {
+export function summarizeActualPeriods(values, coverages = null) {
   const totalActualTrips = values.reduce((sum, value) => sum + value, 0);
   const periodsWithData = values.filter((value) => value > 0);
 
+  // คำนวณจำนวน Period จริงตามสัดส่วนวันที่มีข้อมูล (ไม่ Fix จำนวนสัปดาห์)
+  let effectivePeriods = periodsWithData.length;
+  if (Array.isArray(coverages) && coverages.length === values.length) {
+    const weightedSum = values.reduce((sum, value, idx) => {
+      if (value <= 0) return sum;
+      const weight = Number(coverages[idx]);
+      return sum + (weight > 0 ? weight : 1);
+    }, 0);
+    if (weightedSum > 0) effectivePeriods = weightedSum;
+  }
+
   return {
     totalActualTrips,
-    averageActualPerPeriod: periodsWithData.length ? totalActualTrips / periodsWithData.length : 0,
+    averageActualPerPeriod: effectivePeriods > 0 ? totalActualTrips / effectivePeriods : 0,
     peakActualPerPeriod: values.length ? Math.max(...values) : 0,
     minimumActualPerPeriod: periodsWithData.length ? Math.min(...periodsWithData) : 0,
-    periodsWithData: periodsWithData.length
+    periodsWithData: periodsWithData.length,
+    effectivePeriods
   };
 }
 

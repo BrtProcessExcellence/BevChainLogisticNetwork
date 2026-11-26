@@ -1,13 +1,10 @@
-/**
- * ==============================================================================
- * BEVCHAIN LOGISTICS NETWORK - MASTER STYLESHEET (css/style.css)
- * ==============================================================================
- */
+@import 'tailwindcss';
+@custom-variant dark (&:where(.dark, .dark *));
 
-/* ==============================================================================
-   1. IMPORTS & CSS VARIABLES
-   ============================================================================== */
-@import url('https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700;800;900&display=swap');
+@theme {
+  --font-sans: 'Sarabun', sans-serif;
+  --font-Sarabun: 'Sarabun', sans-serif;
+}
 
 :root {
   --font-main: 'Sarabun', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;

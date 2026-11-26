@@ -1,9 +1,3 @@
-/**
- * ==============================================================================
- * MAIN APP CONTROLLER (VITE + ES MODULES ENTRY POINT - FULLY RESTORED)
- * ==============================================================================
- */
-
 import { applySmartTranslation } from './config/constants.js';
 import { signInWithMicrosoft, signOutUser, initializeAuthSession, setLoginButtonState } from './services/auth.js';
 import {
@@ -37,7 +31,8 @@ import {
   isTrendOnPeakMonth,
   isTrendOnPeakWeek,
   parseTrendDateKey,
-  summarizeActualPeriods
+  summarizeActualPeriods,
+  getTrendBucketCoverage
 } from './utils/trend.js';
 import { parseNum, formatNum, cleanAllSpaces, escapeHtml, escapeAttr } from './utils/helpers.js';
 import { injectSpeedInsights } from '@vercel/speed-insights';
@@ -97,27 +92,6 @@ window.toggleRouteDetail = toggleRouteDetail;
 window.highlightSubconRoute = highlightSubconRoute;
 window.routeTrendChart = null;
 
-// ฟังก์ชันเปิด-ปิด กล่องกราฟ Trend
-// window.toggleTrendChart = function () {
-//   const container = document.getElementById('trend-chart-container');
-//   if (!container) return;
-
-//   const isHidden = container.classList.contains('hidden') || container.classList.contains('opacity-0');
-
-//   if (isHidden) {
-//     container.classList.remove('hidden');
-//     // หน่วงเวลาเล็กน้อยให้ CSS รัน Animation เลื่อนขึ้น
-//     setTimeout(() => {
-//       container.classList.remove('opacity-0', 'translate-y-10', 'pointer-events-none');
-//       container.classList.add('opacity-100', 'translate-y-0', 'pointer-events-auto');
-//       window.renderTrendChart();
-//     }, 10);
-//   } else {
-//     container.classList.remove('opacity-100', 'translate-y-0', 'pointer-events-auto');
-//     container.classList.add('opacity-0', 'translate-y-10', 'pointer-events-none');
-//     setTimeout(() => container.classList.add('hidden'), 300);
-//   }
-// };
 function getActiveTrendSyncContext() {
   const container = document.getElementById('trend-chart-container');
   if (!container || container.classList.contains('hidden') || !window.globalTrendIndex) {
@@ -171,19 +145,44 @@ function getActiveTrendSyncContext() {
 
   const metricsCache = new Map();
   const routeTxIndex = window.globalTrendIndex || {};
+  const fallbackTxIndex = window.globalFallbackTrendIndex || {};
 
-  const getMetrics = (rowMatchKey) => {
-    if (metricsCache.has(rowMatchKey)) return metricsCache.get(rowMatchKey);
+  // นับจำนวนเส้นทางที่ต้องใช้คีย์สำรอง 6 ฟิลด์ร่วมกัน เพื่อหารเฉลี่ยไม่ให้ยอดในตารางนับซ้ำ
+  const fallbackShareCounts = {};
+  const activeRoutes = Array.isArray(window.currentFilteredData) ? window.currentFilteredData : [];
+  for (let i = 0; i < activeRoutes.length; i++) {
+    const p = activeRoutes[i]?._parsed;
+    if (!p || !p.fallbackMatchKey) continue;
+    const hasExactInRange = (routeTxIndex[p.rowMatchKey] || []).some((tx) => tx.d >= startStr && tx.d <= endStr);
+    if (!hasExactInRange) {
+      fallbackShareCounts[p.fallbackMatchKey] = (fallbackShareCounts[p.fallbackMatchKey] || 0) + 1;
+    }
+  }
 
-    const txList = routeTxIndex[rowMatchKey] || [];
+  const getMetrics = (rowMatchKey, fallbackMatchKey = '') => {
+    const cacheKey = `${rowMatchKey}||${fallbackMatchKey}`;
+    if (metricsCache.has(cacheKey)) return metricsCache.get(cacheKey);
+
+    let txList = (routeTxIndex[rowMatchKey] || []).filter((tx) => tx.d >= startStr && tx.d <= endStr);
+    let shareDivisor = 1;
+
+    if (txList.length === 0 && fallbackMatchKey && fallbackTxIndex[fallbackMatchKey]) {
+      txList = fallbackTxIndex[fallbackMatchKey].filter((tx) => {
+        if (tx.d < startStr || tx.d > endStr) return false;
+        const primaryHasExactInRange = (routeTxIndex[tx.primaryKey] || []).some(
+          (ptx) => ptx.d >= startStr && ptx.d <= endStr
+        );
+        return !primaryHasExactInRange;
+      });
+      shareDivisor = fallbackShareCounts[fallbackMatchKey] || 1;
+    }
+
     let totalActual = 0;
     let peakActual = 0;
     let offPeakActual = 0;
 
     for (let i = 0; i < txList.length; i++) {
       const tx = txList[i];
-      if (tx.d < startStr || tx.d > endStr) continue;
-
       const isPeak = checkIsPeak(tx.d);
       if (isPeak && !showOnPeak) continue;
       if (!isPeak && !showOffPeak) continue;
@@ -197,12 +196,12 @@ function getActiveTrendSyncContext() {
     }
 
     const result = {
-      trips: weeksInRange > 0 ? totalActual / weeksInRange : 0,
-      peak: peakWeeksInRange > 0 ? peakActual / peakWeeksInRange : 0,
-      offPeak: offPeakWeeksInRange > 0 ? offPeakActual / offPeakWeeksInRange : 0
+      trips: weeksInRange > 0 ? totalActual / shareDivisor / weeksInRange : 0,
+      peak: peakWeeksInRange > 0 ? peakActual / shareDivisor / peakWeeksInRange : 0,
+      offPeak: offPeakWeeksInRange > 0 ? offPeakActual / shareDivisor / offPeakWeeksInRange : 0
     };
 
-    metricsCache.set(rowMatchKey, result);
+    metricsCache.set(cacheKey, result);
     return result;
   };
 
@@ -215,18 +214,50 @@ function getActiveTrendSyncContext() {
   };
 }
 
-// ฟังก์ชันเปิด-ปิด กล่องกราฟ Trend (เชื่อมโยงกับตารางอัตโนมัติ)
+function syncTrendDateWithMapYear(forceReset = true) {
+  const yearKey = String(window.selectedDashYear || new Date().getFullYear()).toLowerCase();
+  const bounds = (window.trendDateBoundsByYear && window.trendDateBoundsByYear[yearKey]) || {};
+
+  let targetStart = '';
+  let targetEnd = '';
+
+  if (yearKey === '2025') {
+    targetStart = bounds.min || '2025-01-01';
+    targetEnd = bounds.max || '2025-12-31';
+  } else if (yearKey === '2026') {
+    targetStart = bounds.min || '2026-01-01';
+    targetEnd = bounds.max || '2026-09-30';
+  } else {
+    const allBounds = (window.trendDateBoundsByYear && window.trendDateBoundsByYear.all) || {};
+    targetStart = allBounds.min || '2025-01-01';
+    targetEnd = allBounds.max || '2026-09-30';
+  }
+
+  const startInput = document.getElementById('trend-start-date');
+  const endInput = document.getElementById('trend-end-date');
+  const subEl = document.getElementById('trend-subtitle-range');
+
+  if (startInput && (forceReset || !startInput.value)) startInput.value = targetStart;
+  if (endInput && (forceReset || !endInput.value)) endInput.value = targetEnd;
+  if (subEl) {
+    subEl.innerText = `From ${startInput?.value || targetStart} to ${endInput?.value || targetEnd}`;
+  }
+}
+
 window.toggleTrendChart = function () {
   const container = document.getElementById('trend-chart-container');
   if (!container) return;
 
+  const parentBar = container.parentElement;
   const isHidden = container.classList.contains('hidden') || container.classList.contains('opacity-0');
 
   if (isHidden) {
+    if (parentBar) parentBar.style.zIndex = '1100';
     container.classList.remove('hidden');
     setTimeout(() => {
       container.classList.remove('opacity-0', 'translate-y-10', 'pointer-events-none');
       container.classList.add('opacity-100', 'translate-y-0', 'pointer-events-auto');
+      if (typeof syncTrendDateWithMapYear === 'function') syncTrendDateWithMapYear(true);
       window.renderTrendChart(true);
     }, 10);
   } else {
@@ -234,10 +265,165 @@ window.toggleTrendChart = function () {
     container.classList.add('opacity-0', 'translate-y-10', 'pointer-events-none');
     setTimeout(() => {
       container.classList.add('hidden');
+      if (parentBar) parentBar.style.zIndex = '';
       renderTable(window.currentFilteredData);
     }, 300);
   }
 };
+function precomputeTrendData(trendRows) {
+  const routeTxIndex = {};
+  const fallbackTxIndex = {};
+  const boundsByYear = {
+    all: { min: '', max: '' },
+    2025: { min: '', max: '' },
+    2026: { min: '', max: '' }
+  };
+
+  if (!Array.isArray(trendRows) || trendRows.length === 0) {
+    window.trendDateBoundsByYear = boundsByYear;
+    window.globalFallbackTrendIndex = fallbackTxIndex;
+    return { routeTxIndex, fallbackTxIndex, globalMaxDate: '' };
+  }
+
+  for (let i = 0; i < trendRows.length; i++) {
+    const row = trendRows[i];
+    const actualTrips = parseFloat(row.actual_trips);
+    if (!actualTrips || actualTrips <= 0) continue;
+
+    const dateStr = String(row.transaction_date || '')
+      .trim()
+      .slice(0, 10);
+    if (!dateStr) continue;
+
+    const yr = dateStr.slice(0, 4);
+    if (!boundsByYear.all.min || dateStr < boundsByYear.all.min) boundsByYear.all.min = dateStr;
+    if (!boundsByYear.all.max || dateStr > boundsByYear.all.max) boundsByYear.all.max = dateStr;
+
+    if (boundsByYear[yr]) {
+      if (!boundsByYear[yr].min || dateStr < boundsByYear[yr].min) boundsByYear[yr].min = dateStr;
+      if (!boundsByYear[yr].max || dateStr > boundsByYear[yr].max) boundsByYear[yr].max = dateStr;
+    }
+
+    let rowMatchKey = '';
+    if (row.row_match_key) {
+      rowMatchKey = String(row.row_match_key)
+        .split('__')
+        .map((part) => cleanAllSpaces(part) || '-')
+        .join('__');
+    } else {
+      const destProv = row.province || '-';
+      const shipTo = row.ship_to_desc && row.ship_to_desc !== '-' ? row.ship_to_desc : destProv;
+      rowMatchKey = [
+        cleanAllSpaces(row.origin) || '-',
+        cleanAllSpaces(row.customer_name) || '-',
+        cleanAllSpaces(row.product_category) || '-',
+        cleanAllSpaces(destProv) || '-',
+        cleanAllSpaces(row.zone) || '-',
+        cleanAllSpaces(row.truck_type) || '-',
+        cleanAllSpaces(shipTo) || '-',
+        cleanAllSpaces(row.fwd_agent_desc) || '-'
+      ].join('__');
+    }
+
+    const parts = rowMatchKey.split('__');
+    const fallbackKey =
+      parts.length >= 8 ? [parts[0], parts[1], parts[2], parts[3], parts[5], parts[7]].join('__') : rowMatchKey;
+
+    if (!routeTxIndex[rowMatchKey]) routeTxIndex[rowMatchKey] = [];
+    routeTxIndex[rowMatchKey].push({ d: dateStr, v: actualTrips });
+
+    if (!fallbackTxIndex[fallbackKey]) fallbackTxIndex[fallbackKey] = [];
+    fallbackTxIndex[fallbackKey].push({ d: dateStr, v: actualTrips, primaryKey: rowMatchKey });
+  }
+
+  window.trendDateBoundsByYear = boundsByYear;
+  window.globalFallbackTrendIndex = fallbackTxIndex;
+  return { routeTxIndex, fallbackTxIndex, globalMaxDate: boundsByYear.all.max };
+}
+function getTrendActiveRoutesAndFilterState(selectedTimeframe) {
+  const allRoutes = window.globalRouteSheetData || [];
+  if (selectedTimeframe !== 'year') {
+    const filtered = Array.isArray(window.currentFilteredData) ? window.currentFilteredData : allRoutes;
+    const isUnfiltered = filtered.length === allRoutes.length;
+    return { activeRoutes: filtered, hasAttributeFilters: !isUnfiltered };
+  }
+
+  // โหมด Year: ไม่กรองปี (ใช้ข้อมูลทุกปีใน globalRouteSheetData) แต่ยังคงเคารพตัวกรองอื่นๆ ที่เลือกไว้
+  const searchKeyword = (document.querySelector('#filters-content input[type="text"]')?.value || '')
+    .trim()
+    .toLowerCase();
+  const selCarriers = getMultiSelectValues('filter-carrier');
+  const selTruckTypes = getMultiSelectValues('filter-truck-type');
+  const selOriginDCs = getMultiSelectValues('filter-origin-dc');
+  const selOriginZones = getMultiSelectValues('filter-origin-zone');
+  const selDestRegions = getMultiSelectValues('filter-dest-region');
+  const selDestProvinces = getMultiSelectValues('filter-dest-province');
+  const selCustomerTypes = getMultiSelectValues('filter-customer-type');
+  const selCustomerNames = getMultiSelectValues('filter-customer-name');
+  const selShipToDescs = getMultiSelectValues('filter-shipto-desc');
+  const selProducts = getMultiSelectValues('filter-product-cat');
+
+  const minBackhaul = parseFloat(document.getElementById('filter-backhaul-min')?.value) || 0;
+  const maxBackhaul = parseFloat(document.getElementById('filter-backhaul-max')?.value) || 100;
+  const minAvailTrips = parseFloat(document.getElementById('filter-min-avail-trips')?.value) || 0;
+  const heatMetric = document.getElementById('filter-heat-metric')?.value || 'all';
+
+  const isAll = (arr) => arr.includes('all') || arr.length === 0;
+  const hasAttributeFilters =
+    Boolean(searchKeyword) ||
+    minBackhaul > 0 ||
+    maxBackhaul < 100 ||
+    minAvailTrips > 0 ||
+    heatMetric === 'quota' ||
+    !isAll(selCarriers) ||
+    !isAll(selTruckTypes) ||
+    !isAll(selOriginDCs) ||
+    !isAll(selOriginZones) ||
+    !isAll(selDestRegions) ||
+    !isAll(selDestProvinces) ||
+    !isAll(selCustomerTypes) ||
+    !isAll(selCustomerNames) ||
+    !isAll(selShipToDescs) ||
+    !isAll(selProducts);
+
+  if (!hasAttributeFilters) {
+    return { activeRoutes: allRoutes, hasAttributeFilters: false };
+  }
+
+  const matchCriteria = (selectedList, cleanVal) => {
+    if (isAll(selectedList)) return true;
+    return selectedList.some((val) => val !== 'all' && (cleanVal.includes(val) || val.includes(cleanVal)));
+  };
+  const hasOriginZoneFilter = !isAll(selOriginZones);
+
+  const filteredAllYears = allRoutes.filter((row) => {
+    const p = row._parsed;
+    if (!p) return false;
+    if (p.availPct < minBackhaul || p.availPct > maxBackhaul) return false;
+    if (p.availTrips < minAvailTrips) return false;
+    if (heatMetric === 'quota' && p.availPct <= 0) return false;
+
+    if (!matchCriteria(selCarriers, p.cleanCarrier)) return false;
+    if (!matchCriteria(selTruckTypes, p.cleanTruck)) return false;
+    if (!matchCriteria(selOriginDCs, p.cleanOrigin)) return false;
+    if (!matchCriteria(selDestRegions, p.cleanZone)) return false;
+    if (!matchCriteria(selDestProvinces, p.cleanProv)) return false;
+    if (!matchCriteria(selCustomerTypes, p.cleanCustomerType)) return false;
+    if (!matchCriteria(selCustomerNames, p.cleanCustomer)) return false;
+    if (!matchCriteria(selShipToDescs, p.cleanShipTo)) return false;
+    if (!matchCriteria(selProducts, p.cleanProduct)) return false;
+
+    if (hasOriginZoneFilter) {
+      const originInfo = window.originLocationMap ? window.originLocationMap[p.cleanOrigin] : null;
+      if (!matchCriteria(selOriginZones, cleanAllSpaces(originInfo?.zone))) return false;
+    }
+
+    if (searchKeyword && !p.searchIndex.includes(searchKeyword)) return false;
+    return true;
+  });
+
+  return { activeRoutes: filteredAllYears, hasAttributeFilters: true };
+}
 
 window.renderTrendChart = async function (syncTable = true) {
   const chartEl = document.querySelector('#chart-route-trend');
@@ -253,12 +439,44 @@ window.renderTrendChart = async function (syncTable = true) {
     }
   }
 
+  let selectedTimeframe = document.getElementById('trend-grouping')?.value || 'week';
+  if (!['weekday', 'day', 'week', 'month', 'year'].includes(selectedTimeframe)) {
+    selectedTimeframe = 'week';
+  }
+
   const startInput = document.getElementById('trend-start-date');
   const endInput = document.getElementById('trend-end-date');
   let endStr = endInput?.value;
   let startStr = startInput?.value;
 
-  // 💡 ใช้ parseTrendDateKey และ formatTrendDateKey ป้องกันวันที่เพี้ยนจาก Timezone
+  const prevTimeframe = window._lastTrendTimeframe;
+  window._lastTrendTimeframe = selectedTimeframe;
+
+  // เมื่อเปลี่ยน Dropdown เป็น Year ให้ขยายช่วงวันที่ครอบคลุมทุกปีอัตโนมัติเพื่อเห็น Trend หลายปี
+  if (selectedTimeframe === 'year' && prevTimeframe !== 'year') {
+    const allBounds = (window.trendDateBoundsByYear && window.trendDateBoundsByYear.all) || {};
+    if (allBounds.min && allBounds.max) {
+      startStr = allBounds.min;
+      endStr = allBounds.max;
+      if (startInput) startInput.value = startStr;
+      if (endInput) endInput.value = endStr;
+    }
+  } else if (
+    selectedTimeframe !== 'year' &&
+    prevTimeframe === 'year' &&
+    typeof syncTrendDateWithMapYear === 'function'
+  ) {
+    syncTrendDateWithMapYear(true);
+    startStr = startInput?.value;
+    endStr = endInput?.value;
+  }
+
+  if ((!startStr || !endStr) && typeof syncTrendDateWithMapYear === 'function') {
+    syncTrendDateWithMapYear(true);
+    startStr = startInput?.value;
+    endStr = endInput?.value;
+  }
+
   if (!endStr && window.globalMaxTrendDate) {
     endStr = window.globalMaxTrendDate;
     const endDate = parseTrendDateKey(endStr);
@@ -272,11 +490,6 @@ window.renderTrendChart = async function (syncTable = true) {
 
   if (!startStr || !endStr || startStr > endStr) return;
 
-  let selectedTimeframe = document.getElementById('trend-grouping')?.value || 'week';
-  if (!['weekday', 'day', 'week', 'month', 'year'].includes(selectedTimeframe)) {
-    selectedTimeframe = 'week';
-  }
-
   const rawWeekdays = Array.from(document.querySelectorAll('.trend-day-filter:checked'), (input) => input.value);
   const activeWeekdays = rawWeekdays.length > 0 ? rawWeekdays : ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
@@ -284,33 +497,51 @@ window.renderTrendChart = async function (syncTable = true) {
   const showOffPeak = document.getElementById('trend-off-peak')?.checked ?? true;
 
   const routeTxIndex = window.globalTrendIndex || {};
-  const activeRoutes = Array.isArray(window.currentFilteredData)
-    ? window.currentFilteredData
-    : window.globalRouteSheetData || [];
+  const { activeRoutes, hasAttributeFilters } = getTrendActiveRoutesAndFilterState(selectedTimeframe);
 
   const exactRowMap = {};
+  const fallbackRowMap = {};
   const routePlans = [];
 
   activeRoutes.forEach((r) => {
     const p = r._parsed;
-    if (p) {
-      if (!exactRowMap[p.rowMatchKey]) {
-        exactRowMap[p.rowMatchKey] = { sumAvailPct: 0, count: 0, sumWeightedAvailPct: 0, sumWeight: 0 };
-      }
-      const stat = exactRowMap[p.rowMatchKey];
-      const weight = Number(p.trips) || 0;
-      stat.sumAvailPct += p.availPct;
-      stat.count += 1;
-      stat.sumWeightedAvailPct += p.availPct * weight;
-      stat.sumWeight += weight;
+    if (!p) return;
 
-      routePlans.push({
-        trips: p.trips,
-        onPeak: p.peakTrips,
-        offPeak: p.offPeakTrips
-      });
+    const weight = Number(p.trips) || 0;
+
+    if (!exactRowMap[p.rowMatchKey]) {
+      exactRowMap[p.rowMatchKey] = { sumAvailPct: 0, count: 0, sumWeightedAvailPct: 0, sumWeight: 0 };
     }
+    const stat = exactRowMap[p.rowMatchKey];
+    stat.sumAvailPct += p.availPct;
+    stat.count += 1;
+    stat.sumWeightedAvailPct += p.availPct * weight;
+    stat.sumWeight += weight;
+
+    if (p.fallbackMatchKey) {
+      if (!fallbackRowMap[p.fallbackMatchKey]) {
+        fallbackRowMap[p.fallbackMatchKey] = { sumAvailPct: 0, count: 0, sumWeightedAvailPct: 0, sumWeight: 0 };
+      }
+      const fbStat = fallbackRowMap[p.fallbackMatchKey];
+      fbStat.sumAvailPct += p.availPct;
+      fbStat.count += 1;
+      fbStat.sumWeightedAvailPct += p.availPct * weight;
+      fbStat.sumWeight += weight;
+    }
+
+    routePlans.push({
+      trips: p.trips,
+      onPeak: p.peakTrips,
+      offPeak: p.offPeakTrips
+    });
   });
+
+  const getAvailRatioFromStat = (stat) => {
+    if (!stat) return 0;
+    if (stat.sumWeight > 0) return stat.sumWeightedAvailPct / stat.sumWeight / 100;
+    if (stat.count > 0) return stat.sumAvailPct / stat.count / 100;
+    return 0;
+  };
 
   const unitMap = { weekday: 'day', day: 'day', week: 'wk', month: 'mo', year: 'yr' };
   const unitStr = unitMap[selectedTimeframe] || 'wk';
@@ -327,7 +558,6 @@ window.renderTrendChart = async function (syncTable = true) {
   };
 
   const weekdayCounts = { Sun: 0, Mon: 0, Tue: 0, Wed: 0, Thu: 0, Fri: 0, Sat: 0 };
-
   {
     let curD = parseTrendDateKey(startStr);
     const endD = parseTrendDateKey(endStr);
@@ -345,18 +575,23 @@ window.renderTrendChart = async function (syncTable = true) {
     activeWeekdays.length > 0 && totalIncludedDays > 0 ? totalIncludedDays / activeWeekdays.length : 1;
 
   const timeGroupMap = {};
-  Object.keys(exactRowMap).forEach((key) => {
+  const activeWeekSet = new Set();
+
+  // วนลูปตรงจาก routeTxIndex (mv_route_daily_compact) เพื่อให้ยอดวิ่งจริงครบ 100% (173,323.94) ไม่ตกหล่น
+  Object.keys(routeTxIndex).forEach((key) => {
     const txList = routeTxIndex[key];
     if (!txList) return;
 
-    const matchedStat = exactRowMap[key];
-    // 💡 ถ่วงน้ำหนัก % Available ตามจำนวนเที่ยวแผน (สอดคล้องกับ trend.js และ utils.test.js)
-    const availRatio =
-      matchedStat.sumWeight > 0
-        ? matchedStat.sumWeightedAvailPct / matchedStat.sumWeight / 100
-        : matchedStat.count > 0
-          ? matchedStat.sumAvailPct / matchedStat.count / 100
-          : 0;
+    const parts = key.split('__');
+    const fbKey = parts.length >= 8 ? [parts[0], parts[1], parts[2], parts[3], parts[5], parts[7]].join('__') : key;
+
+    const exactStat = exactRowMap[key];
+    const fbStat = !exactStat ? fallbackRowMap[fbKey] : null;
+
+    // หากมีการกรองเฉพาะเส้นทาง/ลูกค้า/คลัง ให้ดึงเฉพาะเส้นทางที่ตรงกับตัวกรอง
+    if (hasAttributeFilters && !exactStat && !fbStat) return;
+
+    const availRatio = exactStat ? getAvailRatioFromStat(exactStat) : fbStat ? getAvailRatioFromStat(fbStat) : 0;
 
     txList.forEach((tx) => {
       if (tx.d < startStr || tx.d > endStr) return;
@@ -368,6 +603,9 @@ window.renderTrendChart = async function (syncTable = true) {
       const dayName = getTrendWeekday(tx.d);
       if (!activeWeekdays.includes(dayName)) return;
 
+      const wkKey = getTrendTimeKey(tx.d, 'week');
+      if (wkKey) activeWeekSet.add(wkKey);
+
       const timeKey = getTrendTimeKey(tx.d, selectedTimeframe);
       if (!timeKey) return;
 
@@ -377,6 +615,8 @@ window.renderTrendChart = async function (syncTable = true) {
     });
   });
 
+  const calendarWeeksCount = activeWeekSet.size > 0 ? activeWeekSet.size : weeksInSelectedRange;
+
   const planByPeriod = aggregateTrendPlanByPeriod(routePlans, {
     startKey: startStr,
     endKey: endStr,
@@ -385,6 +625,7 @@ window.renderTrendChart = async function (syncTable = true) {
     showOnPeak,
     showOffPeak
   });
+
   let displayKeys = [];
   const dStart = parseTrendDateKey(startStr);
   const dEnd = parseTrendDateKey(endStr);
@@ -444,8 +685,8 @@ window.renderTrendChart = async function (syncTable = true) {
     let baselineVal = plan.baseline;
 
     if (selectedTimeframe === 'weekday') {
-      actualVal = actualVal / weeksInSelectedRange;
-      backhaulVal = backhaulVal / weeksInSelectedRange;
+      actualVal = actualVal / calendarWeeksCount;
+      backhaulVal = backhaulVal / calendarWeeksCount;
       baselineVal = baselineVal / (weekdayCounts[key] || 1);
     }
 
@@ -480,16 +721,17 @@ window.renderTrendChart = async function (syncTable = true) {
     }
     categories.push(label);
   });
-  dataBaseline = selectedTimeframe === 'month' ? dataBaseline : getFlatTrendBaseline(dataBaseline);
-  const actualPeriodSummary = summarizeActualPeriods(dataTotal);
 
-  // อัปเดต Subtitle แสดงช่วงวันที่และจำนวนรายการ
+  const bucketCoverages = displayKeys.map((key) =>
+    selectedTimeframe === 'weekday' ? 1 : getTrendBucketCoverage(key, selectedTimeframe, startStr, endStr)
+  );
+  const actualPeriodSummary = summarizeActualPeriods(dataTotal, bucketCoverages);
+
   const subEl = document.getElementById('trend-subtitle-range');
   if (subEl) {
     subEl.innerText = `From ${startStr} to ${endStr}`;
   }
 
-  // คำนวณ KPI Cards
   const avgCapacityPct = sumActualPeriod > 0 ? (sumBackhaulPeriod / sumActualPeriod) * 100 : 0;
 
   const fmtOpts = { minimumFractionDigits: 2, maximumFractionDigits: 2 };
@@ -498,7 +740,6 @@ window.renderTrendChart = async function (syncTable = true) {
     if (el) el.innerHTML = html;
   };
 
-  // นับจำนวนเดือนเต็มที่ถูกเลือกในโหมด Month (12 เดือน, 4 เดือน On Peak หรือ 8 เดือน Off Peak)
   const activeMonthKeys =
     selectedTimeframe === 'month'
       ? displayKeys.filter((mKey) => {
@@ -507,26 +748,43 @@ window.renderTrendChart = async function (syncTable = true) {
         })
       : displayKeys;
 
-  if (selectedTimeframe === 'month') {
-    const monthCount = activeMonthKeys.length || 1;
-    const totalMonthBaseline = activeMonthKeys.reduce((sum, key) => sum + (planByPeriod[key]?.baseline || 0), 0);
-    const flatMonthlyBaseline = routePlans.length > 0 ? Number((totalMonthBaseline / monthCount).toFixed(2)) : null;
-    dataBaseline = displayKeys.map(() => flatMonthlyBaseline);
-  } else {
-    dataBaseline = getFlatTrendBaseline(dataBaseline);
+  let planWeekSum = 0;
+  let planDaySum = 0;
+  activeRoutes.forEach((r) => {
+    const p = r._parsed;
+    if (!p) return;
+    planWeekSum += Number(p.trips) || 0;
+    planDaySum += Number(p.tripsDay) || 0;
+  });
+  const avgWorkingDaysPerWeek = planDaySum > 0 ? planWeekSum / planDaySum : 6;
+
+  let volumeAchievement = sumActualPeriod;
+  let backhaulOpportunity = sumBackhaulPeriod;
+
+  if (selectedTimeframe === 'week') {
+    volumeAchievement = sumActualPeriod / calendarWeeksCount;
+    backhaulOpportunity = sumBackhaulPeriod / calendarWeeksCount;
+  } else if (selectedTimeframe === 'day') {
+    const workingDaysInRange = calendarWeeksCount * avgWorkingDaysPerWeek;
+    volumeAchievement = workingDaysInRange > 0 ? sumActualPeriod / workingDaysInRange : 0;
+    backhaulOpportunity = workingDaysInRange > 0 ? sumBackhaulPeriod / workingDaysInRange : 0;
+  } else if (selectedTimeframe === 'month') {
+    const monthDivisor = activeMonthKeys.length || 1;
+    volumeAchievement = sumActualPeriod / monthDivisor;
+    backhaulOpportunity = sumBackhaulPeriod / monthDivisor;
   }
 
-  const averagePeriods = ['day', 'week', 'month'].includes(selectedTimeframe);
-  const averagePeriodCount =
-    selectedTimeframe === 'week'
-      ? weeksInSelectedRange
-      : selectedTimeframe === 'month'
-        ? activeMonthKeys.length
-        : displayKeys.length;
-  const volumeAchievement =
-    averagePeriods && averagePeriodCount ? sumActualPeriod / averagePeriodCount : sumActualPeriod;
-  const backhaulOpportunity =
-    averagePeriods && averagePeriodCount ? sumBackhaulPeriod / averagePeriodCount : sumBackhaulPeriod;
+  // เส้น Baseline: โหมด Year ใช้ยอด Total Trips ทั้งหมดหารด้วยจำนวนปี (trips/yr) ส่วนโหมดอื่นอิงตาม Volume Achievement
+  const yearCount = displayKeys.length || 1;
+  const rawBaselineVal =
+    selectedTimeframe === 'weekday'
+      ? volumeAchievement / (activeWeekdays.length || 1)
+      : selectedTimeframe === 'year'
+        ? sumActualPeriod / yearCount
+        : volumeAchievement;
+
+  const baselineSeriesVal = activeRoutes.length > 0 || sumActualPeriod > 0 ? Number(rawBaselineVal.toFixed(2)) : null;
+  dataBaseline = displayKeys.map(() => baselineSeriesVal);
 
   const volumeUnitMap = {
     day: 'trips/day',
@@ -542,7 +800,7 @@ window.renderTrendChart = async function (syncTable = true) {
       day: 'Average daily actual volume in selected range',
       week: 'Average weekly actual volume in selected range',
       month: 'Average monthly actual volume in selected range',
-      year: 'Total actual volume in selected range',
+      year: 'Total actual volume across all years in selected range',
       weekday: 'Average weekly actual volume by weekday'
     };
     actualDescription.textContent = descriptionMap[selectedTimeframe] || 'Total actual volume in selected range';
@@ -562,7 +820,6 @@ window.renderTrendChart = async function (syncTable = true) {
   setBadgeHtml('trend-stat-unit2', volumeUnit);
   setBadgeHtml('trend-stat-unit3', `trips/${unitStr}`);
 
-  // 💡 แสดงเส้น On Peak / Off Peak Baseline เฉพาะในโหมด day และ week
   const trendSeries = [
     { name: 'Actual Volume', data: dataTotal, color: '#156082', width: 3, dash: 0, marker: 4, curve: 'monotoneCubic' },
     { name: 'Backhaul', data: dataBackhaul, color: '#9bc53d', width: 3, dash: 0, marker: 4, curve: 'monotoneCubic' },
@@ -647,13 +904,6 @@ window.renderTrendChart = async function (syncTable = true) {
     legend: { show: true, position: 'top', horizontalAlign: 'left', fontSize: '11px', fontWeight: 700 }
   };
 
-  // if (window.routeTrendChart) {
-  //   window.routeTrendChart.updateOptions(options, false, true);
-  //   window.routeTrendChart.updateSeries(options.series);
-  // } else {
-  //   window.routeTrendChart = new ApexCharts(chartEl, options);
-  //   window.routeTrendChart.render();
-  // }
   if (window.routeTrendChart) {
     window.routeTrendChart.updateOptions(options, false, true);
     window.routeTrendChart.updateSeries(options.series);
@@ -662,7 +912,6 @@ window.renderTrendChart = async function (syncTable = true) {
     window.routeTrendChart.render();
   }
 
-  // 💡 อัปเดตตารางด้านล่างให้ตรงกับช่วงเวลาและฟิลเตอร์ของกราฟทันที
   if (syncTable) {
     renderTable(window.currentFilteredData);
   }
@@ -726,55 +975,100 @@ function getAvailColorScale(availPct) {
   if (val <= 70) return { text: 'text-amber-600 dark:text-amber-400 font-bold', hex: '#f59e0b' };
   return { text: 'text-emerald-600 dark:text-emerald-400 font-black', hex: '#10b981' };
 }
-
 function precomputeRouteData(routes) {
   if (!Array.isArray(routes) || routes.length === 0) return [];
   return routes.map((row) => {
     const origin = String(row.origin || row['ต้นทาง'] || '-').trim();
     const destProv = String(row.province || row['จังหวัด'] || '-').trim();
+    const district = String(row.district || row['อำเภอ'] || '-').trim();
+    const shipToParty = String(row.ship_to_party || row['Ship-To Party'] || '-').trim();
     let shipTo = String(row.ship_to_desc || row['Description(Ship-To (Outbound))'] || '').trim();
     if (!shipTo || shipTo === '-') shipTo = destProv;
 
+    // 1. กำหนด dataYear ก่อนนำไปใช้คำนวณสเกลตัวเลข
+    let dataYear =
+      row.data_year !== undefined && row.data_year !== null && row.data_year !== '' ? Number(row.data_year) : null;
+
+    if (!dataYear || Number.isNaN(dataYear)) {
+      const has2026Fields =
+        (row.district && row.district !== '-') ||
+        (row.ship_to_party && row.ship_to_party !== '-') ||
+        (row.total_trips !== undefined && row.total_trips !== null);
+      dataYear = has2026Fields ? 2026 : 2025;
+    }
+
     const workingDays = getOriginWorkingDays(origin);
-    const trips = parseNum(row.avg_trip_week || row['AVG Trip/Week'], 0);
+    const trips = parseNum(row.avg_trip_week ?? row['AVG Trip/Week'], 0);
+    const totalTrips = parseNum(row.total_trips ?? row['totaltrips'] ?? row['Total Trips'], 0);
+
+    const rawTripsDay = row.avg_trip_day ?? row['AVG Trip/Day'];
+    const tripsDay =
+      rawTripsDay !== undefined && rawTripsDay !== null && rawTripsDay !== ''
+        ? parseNum(rawTripsDay, 0)
+        : trips / workingDays;
+
+    // 2. คำนวณ Peak / Off-Peak และปรับสเกลปี 2026 จากยอดรวมสะสมให้เป็นหน่วย trips/wk
     const rawPeak = row.avg_peak ?? row['Avg Peak'];
     const rawOffPeak = row.avg_off_peak ?? row['Avg Off Peak'];
-    const peakTrips = rawPeak !== undefined && rawPeak !== null && rawPeak !== '' ? parseNum(rawPeak, 0) : trips;
-    const offPeakTrips =
+    let peakTrips = rawPeak !== undefined && rawPeak !== null && rawPeak !== '' ? parseNum(rawPeak, 0) : trips;
+    let offPeakTrips =
       rawOffPeak !== undefined && rawOffPeak !== null && rawOffPeak !== '' ? parseNum(rawOffPeak, 0) : trips;
-    const tripsDay = trips / workingDays;
 
-    const totalPct = parseNum(row.pct_total || row['รวม% รับงานต่อทั้งหมด(ห้ามเกิน100%)'], 0);
+    if (dataYear === 2026) {
+      if (trips <= 0) {
+        peakTrips = 0;
+        offPeakTrips = 0;
+      } else if (peakTrips > trips * 2 || offPeakTrips > trips * 2) {
+        const sumRaw = peakTrips + offPeakTrips;
+        const impliedWeeks = sumRaw > 0 ? sumRaw / trips : 39;
+        const peakWeeks2026 = 7; // ช่วง On-Peak ปี 2026 (WK10–WK16 = 7 สัปดาห์)
+        const offPeakWeeks2026 = Math.max(impliedWeeks - peakWeeks2026, 1);
+        peakTrips = peakTrips / peakWeeks2026;
+        offPeakTrips = offPeakTrips / offPeakWeeks2026;
+      }
+    }
+
+    const totalPct = parseNum(row.pct_total ?? row['รวม% รับงานต่อทั้งหมด(ห้ามเกิน100%)'], 0);
     const availPct = Math.max(0, 100 - totalPct);
     const availTrips = trips * (availPct / 100);
-    const availTripsDay = availTrips / workingDays;
+    const availTripsDay = tripsDay * (availPct / 100);
 
-    const cleanOrigin = cleanAllSpaces(origin);
-    const cleanCustomer = cleanAllSpaces(row.customer_name || row['ลูกค้า'] || '-');
-    const cleanCustomerType = cleanAllSpaces(row.customer_type || row['ประเภทลูกค้า'] || '-');
-    const cleanProduct = cleanAllSpaces(row.product_category || row['ประเภทสินค้า'] || '-');
-    const cleanProv = cleanAllSpaces(destProv);
-    const cleanZone = cleanAllSpaces(row.zone || row['Zone'] || '-');
-    const cleanTruck = cleanAllSpaces(row.truck_type || row['ประเภทรถ'] || '-');
-    const cleanShipTo = cleanAllSpaces(shipTo);
-    const cleanCarrier = cleanAllSpaces(row.fwd_agent_desc || row['Description(FwdAgent)'] || '-');
+    const palletsReturn = parseNum(row.pallets_return ?? row['pallets_ return'] ?? row['Pallets Return'], 0);
+    const pctOp = parseNum(row.pct_op ?? row['pct_OP'] ?? row['% OP'], 0);
 
-    const distinctKey = [
-      cleanOrigin,
-      cleanCustomer,
-      cleanCustomerType,
-      cleanProduct,
-      cleanProv,
-      cleanZone,
-      cleanTruck,
-      cleanShipTo
-    ].join('__');
+    const cleanOrigin = cleanAllSpaces(origin) || '-';
+    const cleanCustomer = cleanAllSpaces(row.customer_name || row['ลูกค้า'] || '-') || '-';
+    const cleanCustomerType = cleanAllSpaces(row.customer_type || row['ประเภทลูกค้า'] || '-') || '-';
+    const cleanProduct = cleanAllSpaces(row.product_category || row['ประเภทสินค้า'] || '-') || '-';
+    const cleanProv = cleanAllSpaces(destProv) || '-';
+    const cleanDistrict = cleanAllSpaces(district) || '-';
+    const cleanZone = cleanAllSpaces(row.zone || row['Zone'] || '-') || '-';
+    const cleanTruck = cleanAllSpaces(row.truck_type || row['ประเภทรถ'] || '-') || '-';
+    const cleanShipToParty = cleanAllSpaces(shipToParty) || '-';
+    const cleanShipTo = cleanAllSpaces(shipTo) || '-';
+    const cleanCarrier = cleanAllSpaces(row.fwd_agent_desc || row['Description(FwdAgent)'] || '-') || '-';
+
+    // คีย์ 8 ฟิลด์ตรงกับ mv_route_daily_compact (ไม่มี customer_type)
+    const distinctKey = [cleanOrigin, cleanCustomer, cleanProduct, cleanProv, cleanZone, cleanTruck, cleanShipTo].join(
+      '__'
+    );
 
     const rowMatchKey = `${distinctKey}__${cleanCarrier}`;
-
+    const fallbackMatchKey = [cleanOrigin, cleanCustomer, cleanProduct, cleanProv, cleanTruck, cleanCarrier].join('__');
     const mapRouteKey = `${cleanOrigin}__${cleanShipTo}`;
-    const searchIndex =
-      `${row.id || ''} ${origin} ${destProv} ${row.customer_name || ''} ${row.fwd_agent_desc || ''}`.toLowerCase();
+
+    const searchIndex = [
+      row.id || '',
+      origin,
+      destProv,
+      district !== '-' ? district : '',
+      shipToParty !== '-' ? shipToParty : '',
+      shipTo,
+      row.customer_name || '',
+      row.fwd_agent_desc || ''
+    ]
+      .join(' ')
+      .toLowerCase();
 
     return {
       ...row,
@@ -783,22 +1077,29 @@ function precomputeRouteData(routes) {
         tripsDay,
         availTripsDay,
         trips,
+        totalTrips,
         peakTrips,
         offPeakTrips,
         totalPct,
         availPct,
         availTrips,
+        palletsReturn,
+        pctOp,
+        dataYear,
         cleanOrigin,
         cleanCustomer,
         cleanCustomerType,
         cleanProduct,
         cleanProv,
+        cleanDistrict,
         cleanZone,
         cleanTruck,
+        cleanShipToParty,
         cleanShipTo,
         cleanCarrier,
         distinctKey,
         rowMatchKey,
+        fallbackMatchKey,
         mapRouteKey,
         searchIndex
       }
@@ -815,57 +1116,6 @@ function fastClean(val) {
   cached = str.replace(/\s+/g, '').trim().toLowerCase() || '-';
   cleanStrCache.set(str, cached);
   return cached;
-}
-
-function precomputeTrendData(trendRows) {
-  const routeTxIndex = {}; // เก็บในรูปแบบ { rowMatchKey: [ { d, v }, ... ] }
-  let globalMaxDate = '';
-
-  if (!Array.isArray(trendRows) || trendRows.length === 0) {
-    return { routeTxIndex, globalMaxDate };
-  }
-
-  for (let i = 0; i < trendRows.length; i++) {
-    const row = trendRows[i];
-    const actualTrips = parseFloat(row.actual_trips);
-    if (!actualTrips || actualTrips <= 0) continue;
-
-    const dateStr = String(row.transaction_date || '').trim();
-    if (!dateStr) continue;
-    if (dateStr > globalMaxDate) globalMaxDate = dateStr;
-
-    // 💡 ถ้าดึงมาจาก view_route_daily_compact จะมี row_match_key พร้อมใช้งานทันที
-    let rowMatchKey = row.row_match_key;
-    if (!rowMatchKey) {
-      const destProv = row.province || '-';
-      const shipTo = row.ship_to_desc && row.ship_to_desc !== '-' ? row.ship_to_desc : destProv;
-      rowMatchKey =
-        fastClean(row.origin) +
-        '__' +
-        fastClean(row.customer_name) +
-        '__' +
-        fastClean(row.customer_type) +
-        '__' +
-        fastClean(row.product_category) +
-        '__' +
-        fastClean(destProv) +
-        '__' +
-        fastClean(row.zone) +
-        '__' +
-        fastClean(row.truck_type) +
-        '__' +
-        fastClean(shipTo) +
-        '__' +
-        fastClean(row.fwd_agent_desc);
-    }
-
-    if (!routeTxIndex[rowMatchKey]) {
-      routeTxIndex[rowMatchKey] = [];
-    }
-    routeTxIndex[rowMatchKey].push({ d: dateStr, v: actualTrips });
-  }
-
-  return { routeTxIndex, globalMaxDate };
 }
 
 let trendPreloadPromise = null;
@@ -919,7 +1169,8 @@ window.initAppAfterLogin = async function () {
 
     await yieldToMain();
     updateView();
-    populateDashboardFilters(window.globalRouteSheetData);
+    renderDashYearButtons(window.globalRouteSheetData);
+    populateDashboardFilters(getDashYearFilteredData(window.globalRouteSheetData));
     await applyDynamicFilters();
     await updateExecutiveDashboard(window.globalRouteSheetData);
 
@@ -947,7 +1198,8 @@ async function forceRefreshRouteData() {
     window.globalProcessedTrendData = null;
     const routeData = await fetchNewRouteSheet();
     window.globalRouteSheetData = precomputeRouteData(Array.isArray(routeData) ? routeData : []);
-    populateDashboardFilters(window.globalRouteSheetData);
+    renderDashYearButtons(window.globalRouteSheetData);
+    populateDashboardFilters(getDashYearFilteredData(window.globalRouteSheetData));
     await applyDynamicFilters();
     if (window.state.activeMenuId === 'exec') await updateExecutiveDashboard(window.globalRouteSheetData);
 
@@ -1032,17 +1284,85 @@ function renderSidebarMenu() {
     .join('');
   if (typeof window.lucide !== 'undefined') window.lucide.createIcons({ root: container });
 }
+// ค่าเริ่มต้นของหน้า Executive Dashboard เป็นปีปัจจุบันเสมอ (เช่น '2026')
+window.selectedExecYear = String(new Date().getFullYear());
 
+function getExecYearFilteredData(routes = window.globalRouteSheetData || []) {
+  const targetYear = String(window.selectedExecYear || new Date().getFullYear());
+  if (targetYear === 'all') return routes;
+
+  return routes.filter((row) => {
+    const y =
+      row._parsed?.dataYear ?? (row.data_year !== undefined && row.data_year !== null ? Number(row.data_year) : null);
+    return y !== null && String(y) === targetYear;
+  });
+}
+
+function renderExecYearButtons(routes = []) {
+  const container = document.getElementById('exec-year-filter-group');
+  const badgeEl = document.getElementById('exec-year-active-badge');
+  if (!container) return;
+
+  const currentYear = new Date().getFullYear();
+  const dbYears = new Set();
+
+  routes.forEach((row) => {
+    const y =
+      row._parsed?.dataYear ?? (row.data_year !== undefined && row.data_year !== null ? Number(row.data_year) : null);
+    if (y && !Number.isNaN(y)) dbYears.add(Number(y));
+  });
+
+  // 💡 ถ้าขึ้นปีใหม่แล้ว (เช่น 2027) แต่ใน DB ยังไม่มีข้อมูลปี 2027 ให้ใช้ปีล่าสุดที่มีข้อมูลแทนชั่วคราว
+  if (dbYears.size > 0 && window.selectedExecYear !== 'all' && !dbYears.has(Number(window.selectedExecYear))) {
+    window.selectedExecYear = String(Math.max(...dbYears));
+  }
+
+  const yearSet = new Set([currentYear, ...dbYears]);
+  const sortedYears = Array.from(yearSet).sort((a, b) => a - b);
+  const activeVal = String(window.selectedExecYear || currentYear);
+
+  if (badgeEl) {
+    badgeEl.innerText = activeVal === 'all' ? 'All Years' : `Year ${activeVal}`;
+  }
+
+  const getBtnClass = (isActive) =>
+    isActive
+      ? 'exec-year-btn px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer bg-[#f97316] text-white shadow-sm'
+      : 'exec-year-btn px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-zinc-800';
+
+  const allBtnHtml = `<button type="button" data-year="all" onclick="window.selectExecYear('all')" class="${getBtnClass(activeVal === 'all')}">All</button>`;
+  const yearBtnsHtml = sortedYears
+    .map(
+      (yr) =>
+        `<button type="button" data-year="${yr}" onclick="window.selectExecYear('${yr}')" class="${getBtnClass(activeVal === String(yr))}">${yr}</button>`
+    )
+    .join('');
+
+  container.innerHTML = allBtnHtml + yearBtnsHtml;
+}
+
+window.selectExecYear = async function (yearVal) {
+  window.selectedExecYear = String(yearVal);
+  window.currentSelectedZone = null;
+
+  if (typeof closeExecZoneDetailTable === 'function') {
+    closeExecZoneDetailTable();
+  }
+
+  await updateExecutiveDashboard(window.globalRouteSheetData || []);
+};
 // ==============================================================================
 // 6. EXECUTIVE DASHBOARD LOGIC (RESTORED)
 // ==============================================================================
-async function updateExecutiveDashboard(filteredData = []) {
-  const routeData = filteredData && filteredData.length > 0 ? filteredData : window.globalRouteSheetData;
-  populateExecProvinceMultiSelect(routeData);
-  updateExecNewOrderMappingSection(routeData);
-  updateExecAdvancedAnalytics(routeData);
+async function updateExecutiveDashboard(routes = []) {
+  renderExecYearButtons(routes);
+  const yearFilteredRoutes = getExecYearFilteredData(routes);
+
+  populateExecProvinceMultiSelect(yearFilteredRoutes);
+  updateExecNewOrderMappingSection(yearFilteredRoutes);
+  updateExecAdvancedAnalytics(yearFilteredRoutes);
   if (typeof renderExecRouteHeatmap === 'function') {
-    renderExecRouteHeatmap(routeData);
+    renderExecRouteHeatmap(yearFilteredRoutes);
   }
 }
 
@@ -1074,12 +1394,17 @@ function calculateExecAnalytics(routeData) {
     const truck = String(row.truck_type || row['ประเภทรถ'] || '-').trim();
     const rawFwdAgent = String(row.fwd_agent_desc || row['Description(FwdAgent)'] || row['ผู้รับเหมา'] || '').trim();
 
-    const trips = p ? p.trips : parseNum(row.avg_trip_week, 0);
-    const tripsDay = p ? p.tripsDay : trips / getOriginWorkingDays(origin);
+    const trips = p ? p.trips : parseNum(row.avg_trip_week ?? row['AVG Trip/Week'], 0);
+    const rawTripsDay = row.avg_trip_day ?? row['AVG Trip/Day'];
+    const tripsDay = p
+      ? p.tripsDay
+      : rawTripsDay !== undefined && rawTripsDay !== null && rawTripsDay !== ''
+        ? parseNum(rawTripsDay, 0)
+        : trips / getOriginWorkingDays(origin);
 
     const availPct = p ? p.availPct : Math.max(0, 100 - parseNum(row.pct_total, 0));
     const rowActualAvailTrips = p ? p.availTrips : trips * (availPct / 100);
-    const rowActualAvailTripsDay = p ? p.availTripsDay : rowActualAvailTrips / getOriginWorkingDays(origin);
+    const rowActualAvailTripsDay = p ? p.availTripsDay : tripsDay * (availPct / 100);
 
     result.totalTripsSum += trips;
     result.totalTripsDaySum += tripsDay;
@@ -1197,10 +1522,16 @@ function updateExecAdvancedAnalytics(routeData) {
 }
 
 function renderExecTopKPIs(data) {
+  const fmt2 = (val) =>
+    (Number(val) || 0).toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    });
+  const fmtInt = (val) => Math.round(Number(val) || 0).toLocaleString('en-US');
+
   const distinctTotalCount = Object.keys(data.distinctRouteMap).length;
   const distinctAvailableCount = Object.values(data.distinctRouteMap).filter((r) => r.hasAvailable).length;
-  const distinctAvailPct =
-    distinctTotalCount > 0 ? ((distinctAvailableCount / distinctTotalCount) * 100).toFixed(1) : '0.0';
+  const distinctAvailPct = distinctTotalCount > 0 ? fmt2((distinctAvailableCount / distinctTotalCount) * 100) : '0.00';
 
   const distinctTotalTripsWk = Object.values(data.distinctRouteMap).reduce((sum, r) => sum + r.totalTrips, 0);
   const distinctTotalTripsDay = Object.values(data.distinctRouteMap).reduce((sum, r) => sum + r.totalTripsDay, 0);
@@ -1215,9 +1546,9 @@ function renderExecTopKPIs(data) {
   );
 
   const carrierUnavailPct =
-    data.carrierTotalCount > 0 ? ((data.carrierUnavailableCount / data.carrierTotalCount) * 100).toFixed(1) : '0.0';
+    data.carrierTotalCount > 0 ? fmt2((data.carrierUnavailableCount / data.carrierTotalCount) * 100) : '0.00';
   const carrierAvailPct =
-    data.carrierTotalCount > 0 ? ((data.carrierAvailableCount / data.carrierTotalCount) * 100).toFixed(1) : '0.0';
+    data.carrierTotalCount > 0 ? fmt2((data.carrierAvailableCount / data.carrierTotalCount) * 100) : '0.00';
 
   const setText = (id, text) => {
     const el = document.getElementById(id);
@@ -1233,11 +1564,11 @@ function renderExecTopKPIs(data) {
   setText('kpi-distinct-avail-pct', `(${distinctAvailPct}%)`);
   setHtml(
     'kpi-distinct-total-trips',
-    `<div><strong class="text-slate-700 dark:text-slate-200">${Math.round(distinctTotalTripsWk).toLocaleString()}</strong> trips/wk</div><div class="text-[9px] text-slate-400 font-normal">(~${distinctTotalTripsDay.toFixed(1)} trips/day)</div>`
+    `<div><strong class="text-slate-700 dark:text-slate-200">${fmt2(distinctTotalTripsWk)}</strong> trips/wk</div><div class="text-[9px] text-slate-400 font-normal">(~${fmtInt(distinctTotalTripsDay)} trips/day)</div>`
   );
   setHtml(
     'kpi-distinct-avail-trips',
-    `<div><strong class="text-emerald-700 dark:text-emerald-300">${Math.round(distinctAvailTripsWk).toLocaleString()}</strong> trips/wk</div><div class="text-[9px] text-emerald-500 font-normal">(~${distinctAvailTripsDay.toFixed(1)} trips/day)</div>`
+    `<div><strong class="text-emerald-700 dark:text-emerald-300">${fmt2(distinctAvailTripsWk)}</strong> trips/wk</div><div class="text-[9px] text-emerald-500 font-normal">(~${fmtInt(distinctAvailTripsDay)} trips/day)</div>`
   );
 
   setText('kpi-carrier-total', data.carrierTotalCount.toLocaleString());
@@ -1247,21 +1578,28 @@ function renderExecTopKPIs(data) {
   setText('kpi-carrier-avail-pct', `(${carrierAvailPct}%)`);
   setHtml(
     'kpi-carrier-total-trips',
-    `<div><strong class="text-slate-700 dark:text-slate-200">${Math.round(data.totalTripsSum).toLocaleString()}</strong> trips/wk</div><div class="text-[9px] text-slate-400 font-normal">(~${data.totalTripsDaySum.toFixed(1)} trips/day)</div>`
+    `<div><strong class="text-slate-700 dark:text-slate-200">${fmt2(data.totalTripsSum)}</strong> trips/wk</div><div class="text-[9px] text-slate-400 font-normal">(~${fmtInt(data.totalTripsDaySum)} trips/day)</div>`
   );
   setHtml(
     'kpi-carrier-unavail-trips',
-    `<div><strong class="text-rose-700 dark:text-rose-300">${Math.round(data.unavailTripsSum).toLocaleString()}</strong> trips/wk</div><div class="text-[9px] text-rose-500 font-normal">(~${data.unavailTripsDaySum.toFixed(1)} trips/day)</div>`
+    `<div><strong class="text-rose-700 dark:text-rose-300">${fmt2(data.unavailTripsSum)}</strong> trips/wk</div><div class="text-[9px] text-rose-500 font-normal">(~${fmtInt(data.unavailTripsDaySum)} trips/day)</div>`
   );
   setHtml(
     'kpi-carrier-avail-trips',
-    `<div><strong class="text-emerald-700 dark:text-emerald-300">${Math.round(data.availTripsSum).toLocaleString()}</strong> trips/wk</div><div class="text-[9px] text-emerald-500 font-normal">(~${data.availTripsDaySum.toFixed(1)} trips/day)</div>`
+    `<div><strong class="text-emerald-700 dark:text-emerald-300">${fmt2(data.availTripsSum)}</strong> trips/wk</div><div class="text-[9px] text-emerald-500 font-normal">(~${fmtInt(data.availTripsDaySum)} trips/day)</div>`
   );
 }
 
 function renderExecTruckAvailList(truckAvailMap) {
   const truckListEl = document.getElementById('exec-truck-avail-list');
   if (!truckListEl) return;
+
+  const fmt2 = (val) =>
+    (Number(val) || 0).toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    });
+  const fmtInt = (val) => Math.round(Number(val) || 0).toLocaleString('en-US');
 
   const sortedTrucks = Object.entries(truckAvailMap)
     .map(([type, stat]) => ({
@@ -1311,8 +1649,8 @@ function renderExecTruckAvailList(truckAvailMap) {
           </div>
           <div class="bg-white/80 dark:bg-zinc-900/80 p-2 rounded-xl border border-slate-100 dark:border-slate-800 text-right">
             <span class="text-slate-400 block text-[9px] font-medium">Available Volume</span>
-            <strong class="text-slate-800 dark:text-slate-200 text-xs font-black">${Math.round(item.availTrips).toLocaleString()} <span class="text-[9px] text-slate-400 font-normal">trips/wk</span></strong>
-            <div class="text-[9px] text-emerald-600 dark:text-emerald-400 font-semibold">(~${item.availTripsDay.toFixed(1)} trips/day)</div>
+            <strong class="text-slate-800 dark:text-slate-200 text-xs font-black">${fmt2(item.availTrips)} <span class="text-[9px] text-slate-400 font-normal">trips/wk</span></strong>
+            <div class="text-[9px] text-emerald-600 dark:text-emerald-400 font-semibold">(~${fmtInt(item.availTripsDay)} trips/day)</div>
           </div>
         </div>
       </div>
@@ -1324,6 +1662,12 @@ function renderExecTruckAvailList(truckAvailMap) {
 
 function renderExecCarrierCapacity(carrierAvailMap, allRoutesList) {
   const availCapCountEl = document.getElementById('exec-avail-cap-count');
+  const fmt2 = (val) =>
+    (Number(val) || 0).toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    });
+  const fmtInt = (val) => Math.round(Number(val) || 0).toLocaleString('en-US');
 
   window.drawCarrierCardElements = function (carriers) {
     const listEl = document.getElementById('exec-avail-cap-list');
@@ -1340,11 +1684,11 @@ function renderExecCarrierCapacity(carrierAvailMap, allRoutesList) {
         <div class="carrier-item-card p-3 rounded-2xl bg-slate-50/80 dark:bg-zinc-950/70 border border-slate-200/80 dark:border-slate-800 hover:border-emerald-500 hover:shadow-md transition-all flex flex-col justify-between space-y-2.5 font-sans">
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0"><span class="font-extrabold text-xs text-slate-800 dark:text-slate-100 block truncate" title="${escapeAttr(item.name)}">${escapeHtml(item.name)}</span><span class="text-[10px] text-slate-400 font-medium">${item.count.toLocaleString()} routes registered</span></div>
-            <div class="text-right shrink-0"><span class="text-xs font-black ${color.text} block">${item.avgAvail}%</span><span class="text-[9px] text-slate-400 uppercase tracking-wider">Available</span></div>
+            <div class="text-right shrink-0"><span class="text-xs font-black ${color.text} block">${fmt2(item.avgAvail)}%</span><span class="text-[9px] text-slate-400 uppercase tracking-wider">Available</span></div>
           </div>
           <div class="w-full bg-slate-200 dark:bg-zinc-800 h-1.5 rounded-full overflow-hidden"><div class="h-full rounded-full transition-all duration-500" style="width: ${Math.min(item.avgAvail, 100)}%; background-color: ${color.hex};"></div></div>
           <div class="flex items-center justify-between text-[10px] pt-1 border-t border-slate-200/50 dark:border-slate-800/80 text-slate-400">
-            <span class="font-medium">Available Volume</span><strong class="text-slate-700 dark:text-slate-300 font-bold">~${Math.round(item.availTrips).toLocaleString()} /wk <span class="text-[9px] text-emerald-600 dark:text-emerald-400 font-semibold">(~${item.availTripsDay.toFixed(1)} trips/day)</span></strong>
+            <span class="font-medium">Available Volume</span><strong class="text-slate-700 dark:text-slate-300 font-bold">${fmt2(item.availTrips)} trips/wk <span class="text-[9px] text-emerald-600 dark:text-emerald-400 font-semibold">(~${fmtInt(item.availTripsDay)} trips/day)</span></strong>
           </div>
         </div>
       `;
@@ -1360,7 +1704,7 @@ function renderExecCarrierCapacity(carrierAvailMap, allRoutesList) {
       trips: stat.trips,
       availTrips: stat.availTrips,
       availTripsDay: stat.availTripsDay,
-      avgAvail: Math.round(stat.sumAvail / stat.count)
+      avgAvail: stat.count > 0 ? Number((stat.sumAvail / stat.count).toFixed(2)) : 0
     }))
     .sort((a, b) => (b.avgAvail !== a.avgAvail ? b.avgAvail - a.avgAvail : b.count - a.count));
 
@@ -1382,6 +1726,13 @@ function updateExecNewOrderMappingSection(sourceData) {
     return;
   }
 
+  const fmt2 = (val) =>
+    (Number(val) || 0).toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    });
+  const fmtInt = (val) => Math.round(Number(val) || 0).toLocaleString('en-US');
+
   const zoneStats = {};
   sourceData.forEach((row) => {
     const p = row._parsed;
@@ -1389,12 +1740,17 @@ function updateExecNewOrderMappingSection(sourceData) {
     const zoneName = String(row.zone || row['Zone'] || '').trim();
     if (zoneName && zoneName !== 'undefined' && zoneName !== '-' && zoneName !== 'null') {
       const workingDays = p ? p.workingDays : getOriginWorkingDays(origin);
-      const trips = p ? p.trips : parseNum(row.avg_trip_week, 0);
-      const tripsDay = p ? p.tripsDay : trips / workingDays;
+      const trips = p ? p.trips : parseNum(row.avg_trip_week ?? row['AVG Trip/Week'], 0);
+      const rawTripsDay = row.avg_trip_day ?? row['AVG Trip/Day'];
+      const tripsDay = p
+        ? p.tripsDay
+        : rawTripsDay !== undefined && rawTripsDay !== null && rawTripsDay !== ''
+          ? parseNum(rawTripsDay, 0)
+          : trips / workingDays;
 
       const availPct = p ? p.availPct : Math.max(0, 100 - parseNum(row.pct_total, 0));
       const availTrips = p ? p.availTrips : trips * (availPct / 100);
-      const availTripsDay = p ? p.availTripsDay : availTrips / workingDays;
+      const availTripsDay = p ? p.availTripsDay : tripsDay * (availPct / 100);
 
       if (!zoneStats[zoneName])
         zoneStats[zoneName] = {
@@ -1445,15 +1801,15 @@ function updateExecNewOrderMappingSection(sourceData) {
       <div>
         <h5 class="text-sm font-extrabold text-slate-800 dark:text-white mb-1">${escapeHtml(item.zoneName)}</h5>
         <p class="text-[11px] text-slate-400 font-medium">
-          ${item.totalRoutes.toLocaleString()} routes (${Math.round(item.totalTrips).toLocaleString()} trips/wk • ~${item.totalTripsDay.toFixed(1)} trips/day)
+          ${item.totalRoutes.toLocaleString()} routes (${fmt2(item.totalTrips)} trips/wk • ~${fmtInt(item.totalTripsDay)} trips/day)
         </p>
       </div>
       <div class="text-right">
         <div class="text-sm font-black text-emerald-600 dark:text-emerald-400 mb-1">
-          ${item.availRoutes.toLocaleString()} routes <span class="text-xs">(${item.zoneAvailPct.toFixed(2)}%)</span>
+          ${item.availRoutes.toLocaleString()} routes <span class="text-xs">(${fmt2(item.zoneAvailPct)}%)</span>
         </div>
         <p class="text-[11px] text-slate-400 font-medium">
-          ~${Math.round(item.availTrips).toLocaleString()} trips/wk (~${item.availTripsDay.toFixed(1)} trips/day)
+          ${fmt2(item.availTrips)} trips/wk (~${fmtInt(item.availTripsDay)} trips/day)
         </p>
       </div>
     </div>
@@ -1505,7 +1861,7 @@ function closeExecZoneDetailTable() {
 }
 
 function getExecFilteredRoutes() {
-  let allRoutes = window.globalRouteSheetData || [];
+  const allRoutes = getExecYearFilteredData(window.globalRouteSheetData || []);
   const selectedProvinces = getMultiSelectValues('exec-province');
   const isAllProv = selectedProvinces.includes('all') || selectedProvinces.length === 0;
 
@@ -1546,7 +1902,7 @@ function showExecZoneDetailsTable(zoneName) {
   if (badgeEl) badgeEl.innerText = `${matchedRoutes.length.toLocaleString()} Routes`;
 
   if (matchedRoutes.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="8" class="p-6 text-center text-slate-400 font-sans">No route data found in zone ${escapeHtml(zoneName)}.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" class="p-6 text-center text-slate-400 font-sans">No route data found in zone ${escapeHtml(zoneName)}.</td></tr>`;
   } else {
     tbody.innerHTML = matchedRoutes
       .map((row) => {
@@ -1554,7 +1910,13 @@ function showExecZoneDetailsTable(zoneName) {
         const origin = row.origin || '-';
         const customer = row.customer_name || '-';
         const shipToDesc = row.ship_to_desc || row.province || '-';
-        const avgTrip = p ? p.trips : parseNum(row.avg_trip_week);
+        const avgTrip = p ? p.trips : parseNum(row.avg_trip_week ?? row['AVG Trip/Week']);
+        const rawTripsDay = row.avg_trip_day ?? row['AVG Trip/Day'];
+        const avgTripDay = p
+          ? p.tripsDay
+          : rawTripsDay !== undefined && rawTripsDay !== null && rawTripsDay !== ''
+            ? parseNum(rawTripsDay, 0)
+            : avgTrip / getOriginWorkingDays(origin);
         const availPct = p ? p.availPct : Math.max(0, 100 - parseNum(row.pct_total));
         const color = getAvailColorScale(availPct);
 
@@ -1567,6 +1929,7 @@ function showExecZoneDetailsTable(zoneName) {
           <td class="p-2.5 text-slate-500">${escapeHtml(row.truck_type || '-')}</td>
           <td class="p-2.5 font-semibold text-orange-600 dark:text-orange-400">${escapeHtml(row.fwd_agent_desc || 'ไม่ระบุ')}</td>
           <td class="p-2.5 text-center font-Sarabun font-bold">${formatNum(avgTrip)}</td>
+          <td class="p-2.5 text-center font-Sarabun font-bold text-slate-600 dark:text-slate-300">${formatNum(avgTripDay)}</td>
           <td class="p-2.5 text-right font-Sarabun font-bold ${color.text}">${Math.round(availPct)}%</td>
         </tr>
       `;
@@ -1624,26 +1987,20 @@ function toggleCustomDropdown(dropdownId) {
   const targetDropdown = document.getElementById(dropdownId);
   const isCurrentlyHidden = targetDropdown?.classList.contains('hidden');
 
-  // ปิด Dropdown ทั้งหมดและรีเซ็ตลูกศรกลับเป็น chevron-down
   document.querySelectorAll('.custom-select-dropdown').forEach((el) => {
     el.classList.add('hidden');
   });
-  document.querySelectorAll('.custom-select-container button i[data-lucide]').forEach((icon) => {
-    icon.setAttribute('data-lucide', 'chevron-down');
-  });
+  document
+    .querySelectorAll('.custom-select-container button svg, .custom-select-container button i')
+    .forEach((icon) => {
+      icon.classList.remove('rotate-180');
+    });
 
-  // ถ้าตัวที่คลิกกำลังซ่อนอยู่ ให้เปิด และเปลี่ยนลูกศรเป็น chevron-up
   if (isCurrentlyHidden && targetDropdown) {
     targetDropdown.classList.remove('hidden');
-    const container = targetDropdown.closest('.custom-select-container');
-    if (container) {
-      const icon = container.querySelector('button i[data-lucide]');
-      if (icon) icon.setAttribute('data-lucide', 'chevron-up');
-    }
+    const icon = targetDropdown.closest('.custom-select-container')?.querySelector('button svg, button i');
+    if (icon) icon.classList.add('rotate-180', 'transition-transform', 'duration-200');
   }
-
-  // รีเฟรชไอคอน
-  if (typeof window.lucide !== 'undefined') window.lucide.createIcons();
 }
 
 function filterDropdownList(filterId, keyword) {
@@ -1688,7 +2045,11 @@ function handleCheckboxChange(filterId, value) {
 
 function populateExecProvinceMultiSelect(routeData) {
   const container = document.getElementById('dropdown-exec-province');
-  if (!container || !routeData || routeData.length === 0) return;
+  if (!container) return;
+  if (!routeData || routeData.length === 0) {
+    container.innerHTML = `<div class="p-3 text-center text-xs text-slate-400">No provinces available</div>`;
+    return;
+  }
   const provinces = [...new Set(routeData.map((r) => String(r.province || '').trim()).filter(Boolean))].sort((a, b) =>
     a.localeCompare(b, 'th')
   );
@@ -1713,6 +2074,72 @@ function populateExecProvinceMultiSelect(routeData) {
   updateFilterLabel('exec-province', 'All Provinces');
   if (typeof window.lucide !== 'undefined') window.lucide.createIcons({ root: container });
 }
+// ค่าเริ่มต้นของหน้า Route Dashboard เป็นปีปัจจุบันเสมอ (เช่น '2026')
+window.selectedDashYear = String(new Date().getFullYear());
+
+function getDashYearFilteredData(routes = window.globalRouteSheetData || []) {
+  const targetYear = String(window.selectedDashYear || new Date().getFullYear());
+  if (targetYear === 'all') return routes;
+
+  return routes.filter((row) => {
+    const y =
+      row._parsed?.dataYear ?? (row.data_year !== undefined && row.data_year !== null ? Number(row.data_year) : null);
+    return y !== null && String(y) === targetYear;
+  });
+}
+
+function renderDashYearButtons(routes = []) {
+  const container = document.getElementById('dash-year-filter-group');
+  const badgeEl = document.getElementById('dash-year-active-badge');
+  if (!container) return;
+
+  const currentYear = new Date().getFullYear();
+  const dbYears = new Set();
+
+  routes.forEach((row) => {
+    const y =
+      row._parsed?.dataYear ?? (row.data_year !== undefined && row.data_year !== null ? Number(row.data_year) : null);
+    if (y && !Number.isNaN(y)) dbYears.add(Number(y));
+  });
+
+  // หากขึ้นปีใหม่แล้วแต่ในฐานข้อมูลยังไม่มีข้อมูลปีใหม่ ให้แสดงปีล่าสุดที่มีข้อมูลแทนชั่วคราว
+  if (dbYears.size > 0 && window.selectedDashYear !== 'all' && !dbYears.has(Number(window.selectedDashYear))) {
+    window.selectedDashYear = String(Math.max(...dbYears));
+  }
+
+  const yearSet = new Set([currentYear, ...dbYears]);
+  const sortedYears = Array.from(yearSet).sort((a, b) => a - b);
+  const activeVal = String(window.selectedDashYear || currentYear);
+
+  if (badgeEl) {
+    badgeEl.innerText = activeVal === 'all' ? 'All Years' : `Year ${activeVal}`;
+  }
+
+  const getBtnClass = (isActive) =>
+    isActive
+      ? 'dash-year-btn flex-1 py-1.5 px-2.5 rounded-lg text-xs font-bold transition-all cursor-pointer bg-[#f97316] text-white shadow-sm'
+      : 'dash-year-btn flex-1 py-1.5 px-2.5 rounded-lg text-xs font-bold transition-all cursor-pointer text-slate-600 dark:text-slate-300 hover:bg-white/50 dark:hover:bg-zinc-700/50';
+
+  const allBtnHtml = `<button type="button" data-year="all" onclick="window.selectDashYear('all')" class="${getBtnClass(activeVal === 'all')}">All</button>`;
+  const yearBtnsHtml = sortedYears
+    .map(
+      (yr) =>
+        `<button type="button" data-year="${yr}" onclick="window.selectDashYear('${yr}')" class="${getBtnClass(activeVal === String(yr))}">${yr}</button>`
+    )
+    .join('');
+
+  container.innerHTML = allBtnHtml + yearBtnsHtml;
+}
+
+window.selectDashYear = async function (yearVal) {
+  window.selectedDashYear = String(yearVal);
+  renderDashYearButtons(window.globalRouteSheetData || []);
+  syncTrendDateWithMapYear(true);
+
+  const yearData = getDashYearFilteredData(window.globalRouteSheetData || []);
+  populateDashboardFilters(yearData);
+  await applyDynamicFilters();
+};
 
 function populateDashboardFilters(data) {
   if (!data || data.length === 0) return;
@@ -1791,7 +2218,8 @@ async function applyDynamicFilters() {
 
   const hasOriginZoneFilter = !isAll(selOriginZones);
 
-  const filteredData = window.globalRouteSheetData.filter((row) => {
+  const baseYearData = getDashYearFilteredData(window.globalRouteSheetData);
+  const filteredData = baseYearData.filter((row) => {
     const p = row._parsed;
     if (!p) return false;
     if (p.availPct < minBackhaul || p.availPct > maxBackhaul) return false;
@@ -1825,18 +2253,27 @@ async function applyDynamicFilters() {
   mapRenderDebounceTimer = setTimeout(() => {
     if (window.state.activeMenuId === 'dashboard') updateMapDisplay(filteredData);
 
-    // 💡 สั่งอัปเดตกราฟทันทีเมื่อมีการเปลี่ยนฟิลเตอร์ (ถ้ากราฟเปิดอยู่)
     const trendContainer = document.getElementById('trend-chart-container');
     if (trendContainer && !trendContainer.classList.contains('hidden')) {
-      window.renderTrendChart();
+      window.renderTrendChart(false);
     }
   }, 250);
 }
 
 function resetMapFilters() {
+  // 1. รีเซ็ตปีกลับเป็นปีปัจจุบัน และอัปเดตแถบปุ่มปี
+  window.selectedDashYear = String(new Date().getFullYear());
+  renderDashYearButtons(window.globalRouteSheetData || []);
+
+  // 2. ล้างช่องค้นหาข้อความ
   const searchInput = document.querySelector('#filters-content input[type="text"]');
   if (searchInput) searchInput.value = '';
 
+  // 3. อัปเดตรายการตัวเลือกใน Dropdown ทั้งหมดให้ตรงกับข้อมูลของปีปัจจุบัน
+  const currentYearData = getDashYearFilteredData(window.globalRouteSheetData || []);
+  populateDashboardFilters(currentYearData);
+
+  // 4. รีเซ็ตสถานะ Checkbox และป้ายกำกับเริ่มต้น (กรณีที่ยังไม่มีข้อมูลโหลดเข้ามา)
   const filterIds = [
     'filter-carrier',
     'filter-truck-type',
@@ -1854,9 +2291,11 @@ function resetMapFilters() {
     checkboxes.forEach((cb) => {
       cb.checked = cb.value === 'ALL';
     });
-    updateFilterLabel(id);
+    const defaultLabel = document.getElementById(`label-${id}`)?.dataset.default || 'All';
+    updateFilterLabel(id, defaultLabel);
   });
 
+  // 5. ล้างค่าตัวกรองตัวเลขและรีเซ็ตโหมด Heatmap / Display Mode
   const minInput = document.getElementById('filter-backhaul-min');
   const maxInput = document.getElementById('filter-backhaul-max');
   const minTripsInput = document.getElementById('filter-min-avail-trips');
@@ -1882,278 +2321,6 @@ function resetMapFilters() {
   applyDynamicFilters();
 }
 
-// function groupRouteData(filteredData = []) {
-//   const groupedRoutes = {};
-//   filteredData.forEach((row) => {
-//     const p = row._parsed;
-//     if (!p) return;
-//     const routeKey = p.distinctKey;
-
-//     if (!groupedRoutes[routeKey]) {
-//       groupedRoutes[routeKey] = {
-//         id: 'grp-' + Math.random().toString(36).substring(2, 11),
-//         origin: row.origin || '-',
-//         zone: row.zone || '-',
-//         province: row.province || '-',
-//         customerName: row.customer_name || '-',
-//         customerType: row.customer_type || '-',
-//         shipToDesc: row.ship_to_desc || row.province || '-',
-//         productCat: row.product_category || '-',
-//         truckType: row.truck_type || '-',
-//         mapRouteKey: p.mapRouteKey,
-//         uniqueSubcons: new Set(),
-//         totalTrips: 0,
-//         totalAvailTrips: 0,
-//         sumPct: 0,
-//         availablePct: 0,
-//         vendors: []
-//       };
-//     }
-
-//     if (p.cleanCarrier && p.cleanCarrier !== '-') {
-//       groupedRoutes[routeKey].uniqueSubcons.add(row.fwd_agent_desc);
-//     }
-
-//     groupedRoutes[routeKey].totalTrips += p.trips;
-//     groupedRoutes[routeKey].totalAvailTrips += p.availTrips;
-//     groupedRoutes[routeKey].sumPct += p.totalPct;
-//     groupedRoutes[routeKey].vendors.push(row);
-//   });
-
-//   Object.values(groupedRoutes).forEach((grp) => {
-//     const count = grp.vendors.length;
-//     grp.availablePct = Math.max(0, Math.round(100 - (count > 0 ? grp.sumPct / count : 0)));
-//     grp.vendors.sort((a, b) => b._parsed.availTrips - a._parsed.availTrips);
-//   });
-
-//   return groupedRoutes;
-// }
-
-// function renderTable(filteredData = []) {
-//   const tbody = document.getElementById('table-body');
-//   if (!tbody) return;
-//   const groupedRoutes = groupRouteData(filteredData);
-//   const routeKeys = Object.keys(groupedRoutes);
-
-//   const setText = (id, text) => {
-//     const el = document.getElementById(id);
-//     if (el) el.innerText = text;
-//   };
-
-//   if (routeKeys.length === 0) {
-//     tbody.innerHTML = `<tr><td colspan="7" class="p-6 text-center text-slate-500 font-sans">No routes found for the selected filters.</td></tr>`;
-//     setText('ops-count', '0');
-//     setText('ops-avail-groups', '0');
-//     setText('ops-unavail-groups', '0');
-//     setText('ops-avail-pct', '0.0%');
-//     setText('ops-total-volume', '0');
-//     setText('ops-avail-volume', '0');
-//     document.getElementById('table-pagination').innerHTML = '';
-//     return;
-//   }
-
-//   let totalTripsSum = 0,
-//     totalAvailTripsSum = 0,
-//     availRouteGroupsCount = 0,
-//     unavailRouteGroupsCount = 0;
-//   routeKeys.forEach((key) => {
-//     const grp = groupedRoutes[key];
-//     totalTripsSum += grp.totalTrips;
-//     totalAvailTripsSum += grp.totalAvailTrips;
-//     if (grp.availablePct > 0) availRouteGroupsCount++;
-//     else unavailRouteGroupsCount++;
-//   });
-
-//   const availPct = ((availRouteGroupsCount / routeKeys.length) * 100).toFixed(1);
-
-//   routeKeys.sort((a, b) => {
-//     const routeA = groupedRoutes[a];
-//     const routeB = groupedRoutes[b];
-//     if (routeB.totalTrips !== routeA.totalTrips) return routeB.totalTrips - routeA.totalTrips;
-//     return String(a).localeCompare(String(b), 'th');
-//   });
-
-//   window.currentGroupKeys = routeKeys;
-//   window.currentGroupMap = groupedRoutes;
-
-//   setText('ops-count', routeKeys.length.toLocaleString());
-//   setText('ops-avail-groups', availRouteGroupsCount.toLocaleString());
-//   setText('ops-unavail-groups', unavailRouteGroupsCount.toLocaleString());
-//   setText('ops-avail-pct', `${availPct}%`);
-//   setText('ops-total-volume', Math.round(totalTripsSum).toLocaleString());
-//   setText('ops-avail-volume', formatNum(totalAvailTripsSum, 1));
-
-//   const columns = [
-//     '',
-//     'Route',
-//     'Customer (Type) & Item (Type)',
-//     'Truck (Type)',
-//     'Carriers',
-//     'Sum Trip/Week',
-//     'Available Backhaul'
-//   ];
-//   document.getElementById('table-head').innerHTML =
-//     `<tr class="text-[10px] uppercase tracking-wider border-b text-slate-500 border-slate-200 dark:text-slate-400 dark:border-slate-700 bg-slate-50/60 dark:bg-zinc-900/60 font-sans">${columns.map((col, i) => `<th class="p-3 font-bold ${i === 0 ? 'w-10 text-center' : ''}">${col}</th>`).join('')}</tr>`;
-
-//   const totalPages = Math.ceil(routeKeys.length / PAGE_SIZE);
-//   if (currentPage > totalPages) currentPage = 1;
-//   const startIndex = (currentPage - 1) * PAGE_SIZE;
-//   const paginatedKeys = routeKeys.slice(startIndex, startIndex + PAGE_SIZE);
-
-//   let html = '';
-//   paginatedKeys.forEach((key) => {
-//     const grp = groupedRoutes[key];
-//     const color = getAvailColorScale(grp.availablePct);
-//     const vendorCount = grp.vendors.length;
-
-//     const totalOffPeak = grp.vendors.reduce((sum, v) => sum + parseNum(v.avg_off_peak || v['Avg Off Peak'], 0), 0);
-//     const totalPeak = grp.vendors.reduce((sum, v) => sum + parseNum(v.avg_peak || v['Avg Peak'], 0), 0);
-
-//     const avgBoonrawd =
-//       vendorCount > 0
-//         ? Math.round(
-//             grp.vendors.reduce((sum, v) => sum + parseNum(v.pct_boonrawd || v['%รับงานต่อสำหรับงานบุญรอด'], 0), 0) /
-//               vendorCount
-//           )
-//         : 0;
-//     const avgOwn =
-//       vendorCount > 0
-//         ? Math.round(
-//             grp.vendors.reduce((sum, v) => sum + parseNum(v.pct_own || v['%รับงานต่องานของผู้รับเหมาเอง'], 0), 0) /
-//               vendorCount
-//           )
-//         : 0;
-//     const avgOutside =
-//       vendorCount > 0
-//         ? Math.round(
-//             grp.vendors.reduce(
-//               (sum, v) => sum + parseNum(v.pct_brf_outside || v['%รับงานต่อ สำหรับงานนอกของ BRF'], 0),
-//               0
-//             ) / vendorCount
-//           )
-//         : 0;
-
-//     html += `
-//       <tr id="row-${grp.id}" data-map-key="${escapeAttr(grp.mapRouteKey)}" class="text-xs border-b border-slate-100 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-zinc-800/50 transition-colors cursor-pointer font-sans" onclick="window.onTableRowClick('${escapeAttr(grp.mapRouteKey)}', '${grp.id}')">
-//         <td class="p-3 text-center"><i data-lucide="chevron-right" id="icon-${grp.id}" class="w-4 h-4 text-slate-400 transition-transform duration-200 inline-block"></i></td>
-//         <td class="p-3 whitespace-nowrap">
-//           <div class="font-bold text-slate-800 dark:text-white">${escapeHtml(grp.origin)} &rarr; ${escapeHtml(grp.shipToDesc)}</div>
-//           <div class="text-[10px] text-slate-400">Zone: ${escapeHtml(grp.zone)}</div>
-//         </td>
-//         <td class="p-3 max-w-[200px]">
-//           <div class="font-bold text-slate-800 dark:text-slate-200 truncate"><span>${escapeHtml(grp.customerName)}</span> <span class="text-xs font-normal text-slate-500">(${escapeHtml(grp.customerType)})</span></div>
-//           <div class="text-[10px] text-slate-400 truncate mt-0.5">${escapeHtml(grp.productCat)}</div>
-//         </td>
-//         <td class="p-3 whitespace-nowrap"><div class="font-semibold text-blue-600 dark:text-blue-400">${escapeHtml(grp.truckType)}</div></td>
-//         <td class="p-3"><span class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-slate-300 font-extrabold text-[10px]">${vendorCount}</span></td>
-//         <td class="p-3 whitespace-nowrap">
-//           <div class="font-Sarabun font-bold text-slate-800 dark:text-slate-200">${formatNum(grp.totalTrips)} Trip/WK</div>
-//           <div class="text-[10px] font-Sarabun text-slate-500 dark:text-slate-400 mt-0.5">
-//             Off: <span class="font-bold text-slate-700 dark:text-slate-300">${formatNum(totalOffPeak)}</span> | On: <span class="font-bold text-slate-700 dark:text-slate-300">${formatNum(totalPeak)}</span>
-//           </div>
-//         </td>
-//         <td class="p-3 min-w-[170px]">
-//           <div class="flex items-center justify-between text-[10px] font-Sarabun font-bold mb-1">
-//             <span class="text-slate-500">Available:</span>
-//             <span class="${color.text}">${grp.availablePct}% <span class="text-slate-400 font-normal">(~${formatNum(grp.totalAvailTrips, 1)} trips/wk)</span></span>
-//           </div>
-//           <div class="w-full bg-slate-200 dark:bg-zinc-800 h-1.5 rounded-full overflow-hidden flex shadow-inner mb-1">
-//             <div class="bg-blue-500 h-full transition-all" style="width: ${avgBoonrawd}%"></div>
-//             <div class="bg-emerald-500 h-full transition-all" style="width: ${avgOwn}%"></div>
-//             <div class="bg-amber-500 h-full transition-all" style="width: ${avgOutside}%"></div>
-//           </div>
-//           <div class="flex justify-between text-[9px] font-Sarabun leading-tight">
-//             <span class="text-blue-500 font-semibold">BRT ${avgBoonrawd}%</span>
-//             <span class="text-emerald-500 font-semibold">Own ${avgOwn}%</span>
-//             <span class="text-amber-500 font-semibold">Ext ${avgOutside}%</span>
-//           </div>
-//         </td>
-//       </tr>
-//       <tr id="detail-${grp.id}" class="border-b border-slate-200 dark:border-slate-800 font-sans">
-//         <td colspan="7" class="p-0">
-//           <div class="accordion-detail" id="content-${grp.id}">
-//             <div class="p-4 pl-12 border-l-4 border-orange-500 m-3 rounded-2xl bg-slate-50/80 dark:bg-zinc-950/80 shadow-inner">
-//               <h4 class="text-xs font-bold mb-2 text-slate-700 dark:text-slate-300">Carriers Details (${vendorCount})</h4>
-//               <table class="w-full text-xs text-left border-collapse">
-//                 <thead class="text-slate-400 dark:text-slate-500 uppercase text-[10px] tracking-wider border-b border-slate-200 dark:border-slate-800">
-//                   <tr>
-//                     <th class="py-2 px-3 font-bold w-1/4">Carrier Name</th>
-//                     <th class="py-2 px-2 font-bold text-center w-20">Avg Trip</th>
-//                     <th class="py-2 px-2 font-bold text-center w-20">Off Peak</th>
-//                     <th class="py-2 px-2 font-bold text-center w-20">Peak</th>
-//                     <th class="py-2 px-3 font-bold text-center w-28">Available Capacity</th>
-//                     <th class="py-2 px-3 font-bold text-center w-28">Available Trips/Wk</th>
-//                     <th class="py-2 px-3 font-bold text-center">Available Proportion</th>
-//                   </tr>
-//                 </thead>
-//                 <tbody class="divide-y divide-slate-200/60 dark:divide-slate-800/60 text-slate-700 dark:text-slate-300">
-//                   ${grp.vendors
-//                     .map((v) => {
-//                       const vp = v._parsed;
-//                       const fwdAgentName = v.fwd_agent_desc || '-';
-//                       const vOutsideRoute = String(v.brf_outside_route || '').trim();
-//                       const vTrip = vp ? vp.trips : parseNum(v.avg_trip_week, 0);
-//                       const vOffPeak = parseNum(v.avg_off_peak || v['Avg Off Peak'], 0);
-//                       const vPeak = parseNum(v.avg_peak || v['Avg Peak'], 0);
-//                       const vendorAvailablePct = vp ? vp.availPct : Math.max(0, 100 - parseNum(v.pct_total, 0));
-//                       const vendorAvailTrips = vp ? vp.availTrips : vTrip * (vendorAvailablePct / 100);
-//                       const isFull = vendorAvailablePct === 0;
-//                       const bVal = parseNum(v.pct_boonrawd || v['%รับงานต่อสำหรับงานบุญรอด'], 0);
-//                       const oVal = parseNum(v.pct_own || v['%รับงานต่องานของผู้รับเหมาเอง'], 0);
-//                       const extVal = parseNum(v.pct_brf_outside || v['%รับงานต่อ สำหรับงานนอกของ BRF'], 0);
-//                       const vendorBadgeColor = isFull
-//                         ? 'bg-rose-50 text-rose-600 border border-rose-200'
-//                         : 'bg-emerald-50 text-emerald-600 border border-emerald-200';
-
-//                       return `
-//                       <tr class="hover:bg-slate-100/60 dark:hover:bg-zinc-900/60 transition-colors">
-//                         <td class="py-3 px-3 font-bold text-slate-800 dark:text-slate-200">
-//                           ${escapeHtml(fwdAgentName)}${vOutsideRoute && vOutsideRoute !== '-' ? `<span class="block text-[10px] text-slate-400 font-normal mt-0.5">เส้นทางนอก BRF: ${escapeHtml(vOutsideRoute)}</span>` : ''}
-//                         </td>
-//                         <td class="py-3 px-2 text-center font-Sarabun font-bold">${formatNum(vTrip)}</td>
-//                         <td class="py-3 px-2 text-center font-Sarabun text-slate-500">${formatNum(vOffPeak)}</td>
-//                         <td class="py-3 px-2 text-center font-Sarabun text-slate-500">${formatNum(vPeak)}</td>
-//                         <td class="py-3 px-3 text-center">
-//                           <span class="px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center whitespace-nowrap ${vendorBadgeColor}">
-//                             <span class="w-1.5 h-1.5 rounded-full shrink-0 mr-1.5 ${isFull ? 'bg-rose-500 animate-pulse' : 'bg-emerald-500'}"></span>
-//                             ${Math.round(vendorAvailablePct)}%
-//                           </span>
-//                         </td>
-//                         <td class="py-3 px-3 text-center font-Sarabun font-bold text-slate-700 dark:text-slate-300">
-//                           ${formatNum(vendorAvailTrips, 1)}
-//                         </td>
-//                         <td class="py-3 px-4">
-//                           <div class="max-w-xs mx-auto space-y-1">
-//                             <div class="w-full bg-slate-200 dark:bg-zinc-800 h-2 rounded-full overflow-hidden flex shadow-inner">
-//                               <div class="bg-blue-500 h-full transition-all" style="width: ${bVal}%"></div>
-//                               <div class="bg-emerald-500 h-full transition-all" style="width: ${oVal}%"></div>
-//                               <div class="bg-amber-500 h-full transition-all" style="width: ${extVal}%"></div>
-//                             </div>
-//                             <div class="flex justify-between text-[10px] font-Sarabun text-slate-500 dark:text-slate-400 px-0.5">
-//                               <span class="text-blue-500 font-semibold">BRT ${bVal}%</span>
-//                               <span class="text-emerald-500 font-semibold">Own ${oVal}%</span>
-//                               <span class="text-amber-500 font-semibold">Ext ${extVal}%</span>
-//                             </div>
-//                           </div>
-//                         </td>
-//                       </tr>
-//                     `;
-//                     })
-//                     .join('')}
-//                 </tbody>
-//               </table>
-//             </div>
-//           </div>
-//         </td>
-//       </tr>
-//     `;
-//   });
-
-//   tbody.innerHTML = html;
-//   renderPaginationControls(totalPages, routeKeys.length);
-//   if (typeof window.lucide !== 'undefined') window.lucide.createIcons({ root: tbody });
-// }
-
 function groupRouteData(filteredData = [], trendSync = null) {
   const groupedRoutes = {};
   filteredData.forEach((row) => {
@@ -2161,7 +2328,7 @@ function groupRouteData(filteredData = [], trendSync = null) {
     if (!p) return;
     const routeKey = p.distinctKey;
 
-    const synced = trendSync ? trendSync.getMetrics(p.rowMatchKey) : null;
+    const synced = trendSync ? trendSync.getMetrics(p.rowMatchKey, p.fallbackMatchKey) : null;
     const rowTrips = synced ? synced.trips : p.trips;
     const rowAvailTrips = synced ? rowTrips * (p.availPct / 100) : p.availTrips;
     const rowOffPeak = synced ? synced.offPeak : parseNum(row.avg_off_peak || row['Avg Off Peak'], 0);
@@ -2231,6 +2398,11 @@ function renderTable(filteredData = []) {
     const el = document.getElementById(id);
     if (el) el.innerText = text;
   };
+  const fmt2 = (val) =>
+    (Number(val) || 0).toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    });
 
   if (routeKeys.length === 0) {
     tbody.innerHTML = `<tr><td colspan="7" class="p-6 text-center text-slate-500 font-sans">No routes found for the selected filters.</td></tr>`;
@@ -2238,8 +2410,8 @@ function renderTable(filteredData = []) {
     setText('ops-avail-groups', '0');
     setText('ops-unavail-groups', '0');
     setText('ops-avail-pct', '0.0%');
-    setText('ops-total-volume', '0');
-    setText('ops-avail-volume', '0');
+    setText('ops-total-volume', '0.00');
+    setText('ops-avail-volume', '0.00');
     document.getElementById('table-pagination').innerHTML = '';
     return;
   }
@@ -2272,24 +2444,25 @@ function renderTable(filteredData = []) {
   setText('ops-avail-groups', availRouteGroupsCount.toLocaleString());
   setText('ops-unavail-groups', unavailRouteGroupsCount.toLocaleString());
   setText('ops-avail-pct', `${availPct}%`);
-  setText('ops-total-volume', Math.round(totalTripsSum).toLocaleString());
-  setText('ops-avail-volume', formatNum(totalAvailTripsSum, 1));
+  setText('ops-total-volume', fmt2(totalTripsSum));
+  setText('ops-avail-volume', fmt2(totalAvailTripsSum));
 
   const tripHeaderHtml = trendSync
     ? `Sum Trip/Week <span class="block text-[9px] font-semibold text-orange-500 normal-case">(${trendSync.startStr} ~ ${trendSync.endStr})</span>`
     : 'Sum Trip/Week';
 
-  const columns = [
-    '',
-    'Route',
-    'Customer (Type) & Item (Type)',
-    'Truck (Type)',
-    'Carriers',
-    tripHeaderHtml,
-    'Available Backhaul'
+  const columns = ['', 'Route', 'Customer & Item', 'Truck (Type)', 'Carriers', tripHeaderHtml, 'Available Backhaul'];
+  const thClasses = [
+    'p-3 font-bold w-10 text-center',
+    'p-3 font-bold',
+    'p-3 font-bold',
+    'p-3 font-bold whitespace-nowrap',
+    'p-3 font-bold text-center whitespace-nowrap',
+    'p-3 font-bold whitespace-nowrap',
+    'p-3 font-bold min-w-[225px]'
   ];
   document.getElementById('table-head').innerHTML =
-    `<tr class="text-[10px] uppercase tracking-wider border-b text-slate-500 border-slate-200 dark:text-slate-400 dark:border-slate-700 bg-slate-50/60 dark:bg-zinc-900/60 font-sans">${columns.map((col, i) => `<th class="p-3 font-bold ${i === 0 ? 'w-10 text-center' : ''}">${col}</th>`).join('')}</tr>`;
+    `<tr class="text-[10px] uppercase tracking-wider border-b text-slate-500 border-slate-200 dark:text-slate-400 dark:border-slate-700 bg-slate-50/60 dark:bg-zinc-900/60 font-sans">${columns.map((col, i) => `<th class="${thClasses[i] || 'p-3 font-bold'}">${col}</th>`).join('')}</tr>`;
 
   const totalPages = Math.ceil(routeKeys.length / PAGE_SIZE);
   if (currentPage > totalPages) currentPage = 1;
@@ -2325,6 +2498,16 @@ function renderTable(filteredData = []) {
             ) / vendorCount
           )
         : 0;
+    const avgPalletsReturn =
+      vendorCount > 0
+        ? Math.round(
+            grp.vendors.reduce(
+              (sum, v) =>
+                sum + (v._parsed ? v._parsed.palletsReturn : parseNum(v.pallets_return ?? v['Pallets Return'], 0)),
+              0
+            ) / vendorCount
+          )
+        : 0;
 
     html += `
       <tr id="row-${grp.id}" data-map-key="${escapeAttr(grp.mapRouteKey)}" class="text-xs border-b border-slate-100 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-zinc-800/50 transition-colors cursor-pointer font-sans" onclick="window.onTableRowClick('${escapeAttr(grp.mapRouteKey)}', '${grp.id}')">
@@ -2334,31 +2517,32 @@ function renderTable(filteredData = []) {
           <div class="text-[10px] text-slate-400">Zone: ${escapeHtml(grp.zone)}</div>
         </td>
         <td class="p-3 max-w-[200px]">
-          <div class="font-bold text-slate-800 dark:text-slate-200 truncate"><span>${escapeHtml(grp.customerName)}</span> <span class="text-xs font-normal text-slate-500">(${escapeHtml(grp.customerType)})</span></div>
-          <div class="text-[10px] text-slate-400 truncate mt-0.5">${escapeHtml(grp.productCat)}</div>
+          <div class="font-bold text-slate-800 dark:text-slate-200 truncate"><span>${escapeHtml(grp.customerName)}</span> <span class="text-xs font-normal text-slate-500">(${escapeHtml(grp.productCat)})</span></div>
         </td>
         <td class="p-3 whitespace-nowrap"><div class="font-semibold text-blue-600 dark:text-blue-400">${escapeHtml(grp.truckType)}</div></td>
-        <td class="p-3"><span class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-slate-300 font-extrabold text-[10px]">${vendorCount}</span></td>
+        <td class="p-3 text-center"><span class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-slate-300 font-extrabold text-[10px] inline-block">${vendorCount}</span></td>
         <td class="p-3 whitespace-nowrap">
           <div class="font-Sarabun font-bold text-slate-800 dark:text-slate-200">${formatNum(grp.totalTrips)} Trip/WK</div>
           <div class="text-[10px] font-Sarabun text-slate-500 dark:text-slate-400 mt-0.5">
             Off: <span class="font-bold text-slate-700 dark:text-slate-300">${formatNum(grp.totalOffPeak)}</span> | On: <span class="font-bold text-slate-700 dark:text-slate-300">${formatNum(grp.totalPeak)}</span>
           </div>
         </td>
-        <td class="p-3 min-w-[170px]">
+        <td class="p-3 min-w-[225px]">
           <div class="flex items-center justify-between text-[10px] font-Sarabun font-bold mb-1">
             <span class="text-slate-500">Available:</span>
             <span class="${color.text}">${grp.availablePct}% <span class="text-slate-400 font-normal">(~${formatNum(grp.totalAvailTrips, 1)} trips/wk)</span></span>
           </div>
           <div class="w-full bg-slate-200 dark:bg-zinc-800 h-1.5 rounded-full overflow-hidden flex shadow-inner mb-1">
-            <div class="bg-blue-500 h-full transition-all" style="width: ${avgBoonrawd}%"></div>
-            <div class="bg-emerald-500 h-full transition-all" style="width: ${avgOwn}%"></div>
-            <div class="bg-amber-500 h-full transition-all" style="width: ${avgOutside}%"></div>
+            <div class="bg-blue-500 h-full transition-all" style="width: ${avgBoonrawd}%" title="BRT ${avgBoonrawd}%"></div>
+            <div class="bg-emerald-500 h-full transition-all" style="width: ${avgOwn}%" title="Own ${avgOwn}%"></div>
+            <div class="bg-amber-500 h-full transition-all" style="width: ${avgOutside}%" title="Ext ${avgOutside}%"></div>
+            <div class="bg-purple-500 h-full transition-all" style="width: ${avgPalletsReturn}%" title="Pallets Return ${avgPalletsReturn}%"></div>
           </div>
-          <div class="flex justify-between text-[9px] font-Sarabun leading-tight">
+          <div class="flex justify-between gap-1.5 text-[9px] font-Sarabun leading-tight whitespace-nowrap">
             <span class="text-blue-500 font-semibold">BRT ${avgBoonrawd}%</span>
             <span class="text-emerald-500 font-semibold">Own ${avgOwn}%</span>
             <span class="text-amber-500 font-semibold">Ext ${avgOutside}%</span>
+            <span class="text-purple-500 font-semibold" title="Pallets Return">Plt ${avgPalletsReturn}%</span>
           </div>
         </td>
       </tr>
@@ -2395,6 +2579,7 @@ function renderTable(filteredData = []) {
                       const bVal = parseNum(v.pct_boonrawd || v['%รับงานต่อสำหรับงานบุญรอด'], 0);
                       const oVal = parseNum(v.pct_own || v['%รับงานต่องานของผู้รับเหมาเอง'], 0);
                       const extVal = parseNum(v.pct_brf_outside || v['%รับงานต่อ สำหรับงานนอกของ BRF'], 0);
+                      const pltVal = vp ? vp.palletsReturn : parseNum(v.pallets_return ?? v['Pallets Return'], 0);
                       const vendorBadgeColor = isFull
                         ? 'bg-rose-50 text-rose-600 border border-rose-200'
                         : 'bg-emerald-50 text-emerald-600 border border-emerald-200';
@@ -2419,14 +2604,16 @@ function renderTable(filteredData = []) {
                         <td class="py-3 px-4">
                           <div class="max-w-xs mx-auto space-y-1">
                             <div class="w-full bg-slate-200 dark:bg-zinc-800 h-2 rounded-full overflow-hidden flex shadow-inner">
-                              <div class="bg-blue-500 h-full transition-all" style="width: ${bVal}%"></div>
-                              <div class="bg-emerald-500 h-full transition-all" style="width: ${oVal}%"></div>
-                              <div class="bg-amber-500 h-full transition-all" style="width: ${extVal}%"></div>
+                              <div class="bg-blue-500 h-full transition-all" style="width: ${bVal}%" title="BRT ${bVal}%"></div>
+                              <div class="bg-emerald-500 h-full transition-all" style="width: ${oVal}%" title="Own ${oVal}%"></div>
+                              <div class="bg-amber-500 h-full transition-all" style="width: ${extVal}%" title="Ext ${extVal}%"></div>
+                              <div class="bg-purple-500 h-full transition-all" style="width: ${pltVal}%" title="Pallets Return ${pltVal}%"></div>
                             </div>
-                            <div class="flex justify-between text-[10px] font-Sarabun text-slate-500 dark:text-slate-400 px-0.5">
+                            <div class="flex justify-between gap-1.5 text-[10px] font-Sarabun text-slate-500 dark:text-slate-400 px-0.5 whitespace-nowrap">
                               <span class="text-blue-500 font-semibold">BRT ${bVal}%</span>
                               <span class="text-emerald-500 font-semibold">Own ${oVal}%</span>
                               <span class="text-amber-500 font-semibold">Ext ${extVal}%</span>
+                              <span class="text-purple-500 font-semibold" title="Pallets Return">Plt ${pltVal}%</span>
                             </div>
                           </div>
                         </td>
@@ -2493,32 +2680,39 @@ function onTableRowClick(mapRouteKey, grpId) {
 function focusTableRowByMapKey(mapKey) {
   if (!mapKey) return;
   const tc = document.getElementById('table-container');
-  const chevron = document.getElementById('table-chevron'); // ดึงลูกศรตารางมา
+  const chevron = document.getElementById('table-chevron');
   if (tc && tc.classList.contains('table-hidden')) {
     window.state.isTableExpanded = true;
     tc.classList.remove('table-hidden');
     tc.classList.add('table-expanded');
 
-    // อัปเดตลูกศรให้ชี้ลงเมื่อตารางกางออก
     if (chevron && typeof window.lucide !== 'undefined') {
       chevron.setAttribute('data-lucide', 'chevron-down');
       window.lucide.createIcons({ root: chevron.parentElement });
     }
   }
-  const sourceData =
-    window.currentFilteredData && window.currentFilteredData.length > 0
-      ? window.currentFilteredData
-      : window.globalRouteSheetData;
-  const matchedRows = sourceData.filter((row) => row._parsed.mapRouteKey === mapKey);
+
+  const cleanTargetKey = cleanAllSpaces(mapKey);
+  const yearData = getDashYearFilteredData(window.globalRouteSheetData);
+  const matchedRows = yearData.filter((row) => row._parsed?.mapRouteKey === cleanTargetKey);
+
   if (matchedRows.length === 0) {
     window.showToast('⚠️ No table data found for this route.');
     return;
   }
+
   currentPage = 1;
   window.currentFilteredData = matchedRows;
   renderTable(matchedRows);
+
+  const firstRow = document.querySelector(`#table-body tr[data-map-key="${CSS.escape(cleanTargetKey)}"]`);
+  if (firstRow) {
+    firstRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    firstRow.classList.add('bg-orange-50', 'dark:bg-orange-500/10');
+  }
+
   if (!document.getElementById('trend-chart-container')?.classList.contains('hidden')) {
-    window.renderTrendChart();
+    window.renderTrendChart(false);
   }
 }
 
@@ -2528,7 +2722,9 @@ function filterTableByOrigin(originName) {
     return;
   }
   const cleanTargetOrigin = cleanAllSpaces(originName);
-  const matchedRows = window.globalRouteSheetData.filter((row) => row._parsed.cleanOrigin.includes(cleanTargetOrigin));
+  const yearData = getDashYearFilteredData(window.globalRouteSheetData);
+  const matchedRows = yearData.filter((row) => row._parsed?.cleanOrigin.includes(cleanTargetOrigin));
+
   if (matchedRows.length === 0) {
     window.showToast(`⚠️ No route data found for origin: ${originName}`);
     return;
@@ -2536,8 +2732,9 @@ function filterTableByOrigin(originName) {
   currentPage = 1;
   window.currentFilteredData = matchedRows;
   renderTable(matchedRows);
+
   if (!document.getElementById('trend-chart-container')?.classList.contains('hidden')) {
-    window.renderTrendChart();
+    window.renderTrendChart(false);
   }
 }
 
@@ -2639,40 +2836,65 @@ function analyzeNewOrderMapping() {
   const selectedProvince = document.getElementById('select-dest-province')?.value.trim() || 'ทั้งหมด';
   const customerNameInput = document.getElementById('input-customer-name')?.value.trim() || 'ลูกค้าใหม่';
 
+  const cleanSelectedOrigin = cleanAllSpaces(selectedOrigin);
+  const cleanSelectedProvince = cleanAllSpaces(selectedProvince);
+
   let latInput = parseFloat(document.getElementById('input-lat')?.value);
   let lngInput = parseFloat(document.getElementById('input-lng')?.value);
 
-  if (
-    (isNaN(latInput) || isNaN(lngInput)) &&
-    window.provinceLocationMap &&
-    window.provinceLocationMap[selectedProvince]
-  ) {
-    latInput = window.provinceLocationMap[selectedProvince].lat;
-    lngInput = window.provinceLocationMap[selectedProvince].lng;
+  if ((isNaN(latInput) || isNaN(lngInput)) && window.provinceLocationMap) {
+    const provInfo = window.provinceLocationMap[selectedProvince] || window.provinceLocationMap[cleanSelectedProvince];
+    if (provInfo) {
+      latInput = provInfo.lat;
+      lngInput = provInfo.lng;
+    }
   }
 
   document.getElementById('sim-input-state')?.classList.add('hidden');
   document.getElementById('sim-results-state')?.classList.remove('hidden');
 
   const summaryRouteEl = document.getElementById('summary-route-label');
-  if (summaryRouteEl)
+  if (summaryRouteEl) {
     summaryRouteEl.innerHTML = `${escapeHtml(selectedOrigin)} <i data-lucide="arrow-right" class="w-3 h-3 text-orange-500 inline"></i> ${escapeHtml(selectedProvince)}`;
+    if (typeof window.lucide !== 'undefined') {
+      window.lucide.createIcons({ root: summaryRouteEl });
+    }
+  }
 
-  const matchedSubcons = window.globalRouteSheetData
+  const allRoutes = window.globalRouteSheetData || [];
+  const activeDataset =
+    window.state?.activeMenuId === 'exec' ? getExecYearFilteredData(allRoutes) : getDashYearFilteredData(allRoutes);
+
+  const isAllOrigin = selectedOrigin === 'ทั้งหมด' || selectedOrigin.toLowerCase() === 'all';
+  const isAllProvince = selectedProvince === 'ทั้งหมด' || selectedProvince.toLowerCase() === 'all';
+
+  const matchedSubcons = activeDataset
     .filter((row) => {
       const p = row._parsed;
-      if (selectedOrigin !== 'ทั้งหมด' && !p.cleanOrigin.includes(cleanAllSpaces(selectedOrigin))) return false;
-      if (selectedProvince !== 'ทั้งหมด' && !p.cleanProv.includes(cleanAllSpaces(selectedProvince))) return false;
-      if (p.availPct <= 0 || !row.fwd_agent_desc || row.fwd_agent_desc === 'ไม่ระบุ') return false;
+      if (!p) return false;
+      if (!isAllOrigin && !p.cleanOrigin.includes(cleanSelectedOrigin)) return false;
+      if (!isAllProvince && !p.cleanProv.includes(cleanSelectedProvince)) return false;
+      if (p.availPct <= 0) return false;
+
+      const carrier = String(row.fwd_agent_desc || '').trim();
+      if (!carrier || carrier === '-' || carrier === 'ไม่ระบุ') return false;
+
       return true;
     })
-    .sort((a, b) => b._parsed.availPct - a._parsed.availPct);
+    .sort((a, b) => {
+      if (b._parsed.availPct !== a._parsed.availPct) {
+        return b._parsed.availPct - a._parsed.availPct;
+      }
+      return (b._parsed.availTrips || 0) - (a._parsed.availTrips || 0);
+    });
 
   renderSubconRankings(matchedSubcons);
 
   if (typeof drawAllSheetRoutesOnSimMap === 'function') {
     const customerInfo = { name: customerNameInput, lat: latInput, lng: lngInput };
-    const originInfo = window.originLocationMap ? window.originLocationMap[selectedOrigin] : null;
+    const originInfo = window.originLocationMap
+      ? window.originLocationMap[cleanSelectedOrigin] || window.originLocationMap[selectedOrigin] || null
+      : null;
     drawAllSheetRoutesOnSimMap(matchedSubcons, selectedOrigin, selectedProvince, customerInfo, originInfo);
   }
 }
@@ -2782,14 +3004,15 @@ function setupEventListeners() {
     });
   });
 
-  // 5. ปิด Custom Dropdown เมื่อคลิกที่อื่น (พร้อมคืนค่าลูกศรกลับเป็นชี้ลง)
+  // 5. ปิด Custom Dropdown เมื่อคลิกที่อื่น (ใช้ CSS rotate แทนการสแกน lucide ทั้งหน้า)
   document.addEventListener('click', (event) => {
     if (!event.target.closest('.custom-select-container')) {
       document.querySelectorAll('.custom-select-dropdown').forEach((el) => el.classList.add('hidden'));
-      document.querySelectorAll('.custom-select-container button i[data-lucide]').forEach((icon) => {
-        icon.setAttribute('data-lucide', 'chevron-down');
-      });
-      if (typeof window.lucide !== 'undefined') window.lucide.createIcons();
+      document
+        .querySelectorAll('.custom-select-container button svg, .custom-select-container button i')
+        .forEach((icon) => {
+          icon.classList.remove('rotate-180');
+        });
     }
   });
 
@@ -2826,20 +3049,33 @@ function setupEventListeners() {
     });
   });
 
-  // 8. ปุ่มสลับภาษา TH/EN
+  // 8. ปุ่มสลับภาษา TH/EN (ค่าเริ่มต้นเป็น EN)
   document.getElementById('toggle-lang')?.addEventListener('click', (e) => {
     e.preventDefault();
-    const currentLang = localStorage.getItem('app_lang') || 'th';
-    const nextLang = currentLang === 'th' ? 'en' : 'th';
+    const currentLang = localStorage.getItem('app_lang') || window.state.lang || 'en';
+    const nextLang = currentLang === 'en' ? 'th' : 'en';
+    localStorage.setItem('app_lang', nextLang);
+    window.state.lang = nextLang;
     if (typeof applySmartTranslation === 'function') {
       applySmartTranslation(nextLang);
     }
-    e.target.innerText = nextLang.toUpperCase();
+    e.currentTarget.innerText = nextLang.toUpperCase();
   });
 }
 
 document.addEventListener('DOMContentLoaded', () => {
   if (typeof window.lucide !== 'undefined') window.lucide.createIcons();
+
+  // ตั้งค่าภาษาเริ่มต้นเป็น EN (หรือตามค่าล่าสุดที่บันทึกไว้)
+  const initialLang = localStorage.getItem('app_lang') || 'en';
+  localStorage.setItem('app_lang', initialLang);
+  window.state.lang = initialLang;
+  const langBtn = document.getElementById('toggle-lang');
+  if (langBtn) langBtn.innerText = initialLang.toUpperCase();
+  if (typeof applySmartTranslation === 'function') {
+    applySmartTranslation(initialLang);
+  }
+
   setLoginButtonState('idle');
   setupEventListeners();
 

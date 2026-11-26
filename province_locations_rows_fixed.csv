@@ -1,0 +1,78 @@
+﻿id,province_th,province_en,lat,lng,region
+1,เชียงใหม่,Chiang Mai,18.80658625,98.94661574,Northern
+2,เชียงราย,Chiang Rai,19.91841576,99.76786807,Northern
+3,เพชรบุรี,Phetchaburi,13.09576850,99.96886769,Western
+4,เพชรบูรณ์,Phetchabun,16.32676325,101.25241520,Central
+5,เลย,Loei,17.55369910,101.75238460,North-Eastern
+6,แพร่,Phrae,18.10282825,100.30456760,Northern
+7,แม่ฮ่องสอน,Mae Hong Son,19.10714709,98.04651681,Northern
+8,กระบี่,Krabi,8.11918258,99.10134803,Southern
+9,กรุงเทพมหานคร,Bangkok,13.75633700,100.50175400,BKK
+10,กาญจนบุรี,Kanchanaburi,14.15106601,99.32280649,Western
+11,กาฬสินธุ์,Kalasin,16.53544299,103.56681130,North-Eastern
+12,กำแพงเพชร,Kamphaeng Phet,16.46001814,99.50060942,Central
+13,ขอนแก่น,Khon Kaen,16.47140374,102.75950580,North-Eastern
+14,จันทบุรี,Chanthaburi,12.59591794,102.14040860,Eastern
+15,ฉะเชิงเทรา,Chachoengsao,13.73676524,101.00330880,Eastern
+16,ชลบุรี,Chonburi,13.32646986,101.00331830,Eastern
+17,ชัยนาท,Chai Nat,15.20010394,100.14791740,Central
+18,ชัยภูมิ,Chaiyaphum,15.86759147,102.02613280,North-Eastern
+19,ชุมพร,Chumphon,10.44324532,99.14561039,Southern
+20,ตรัง,Trang,7.61287742,99.61186210,Southern
+21,ตราด,Trat,12.28326917,102.57570450,Eastern
+22,ตาก,Tak,16.84949456,99.14561034,Western
+23,นครนายก,Nakhon Nayok,14.12243452,101.07122940,Central
+24,นครปฐม,Nakhon Pathom,13.97888050,100.17031470,Central
+25,นครพนม,Nakhon Phanom,17.37981979,104.68210550,North-Eastern
+26,นครราชสีมา,Nakhon Ratchasima,14.94184693,102.11736760,North-Eastern
+27,นครศรีธรรมราช,Nakhon Si Thammarat,8.42290010,99.96886557,Southern
+28,นครสวรรค์,Nakhon Sawan,15.68735933,100.12542620,Central
+29,นนทบุรี,Nonthaburi,13.86195343,100.49586620,Central
+30,นราธิวาส,Narathiwat,6.37743098,101.82055400,Southern
+31,น่าน,Nan,18.83333005,100.66466820,Northern
+32,บึงกาฬ,Bueng Kan,18.36971574,103.49747090,North-Eastern
+33,บุรีรัมย์,Buriram,14.89056879,103.03569160,North-Eastern
+34,ปทุมธานี,Pathum Thani,13.98543823,100.55211300,Central
+35,ประจวบคีรีขันธ์,Prachuap Khiri Khan,11.94695977,99.76786350,Western
+36,ปราจีนบุรี,Prachin Buri,14.06174714,101.38847920,Eastern
+37,ปัตตานี,Pattani,6.86270757,101.26373210,Southern
+38,พระนครศรีอยุธยา,Ayutthaya,14.35239184,100.55211280,Central
+39,พะเยา,Phayao,19.16007660,99.85724167,Northern
+40,พังงา,Phangnga,8.43523293,98.52815995,Southern
+41,พัทลุง,Phatthalung,7.62252404,100.12549700,Southern
+42,พิจิตร,Phichit,16.39526621,100.37223870,Central
+43,พิษณุโลก,Phitsanulok,16.79897423,100.21516880,Central
+44,ภูเก็ต,Phuket,7.86492209,98.36360811,Southern
+45,มหาสารคาม,Maha Sarakham,16.13836111,103.28942790,North-Eastern
+46,มุกดาหาร,Mukdahan,16.53291195,104.61214790,North-Eastern
+47,ยโสธร,Yasothon,15.85151649,104.16984430,North-Eastern
+48,ยะลา,Yala,6.55832946,101.22971840,Southern
+49,ร้อยเอ็ด,Roi Et,16.02568557,103.61311960,North-Eastern
+50,ระนอง,Ranong,9.85913085,98.59406787,Southern
+51,ระยอง,Rayong,12.67546403,101.36581280,Eastern
+52,ราชบุรี,Ratchaburi,13.56101168,99.74556134,Western
+53,ลพบุรี,Lop Buri,14.82930303,100.66615990,Central
+54,ลำปาง,Lampang,18.42642118,99.50065107,Northern
+55,ลำพูน,Lamphun,18.54226855,99.05710669,Northern
+56,ศรีสะเกษ,Si Sa Ket,15.08589735,104.33264240,North-Eastern
+57,สกลนคร,Sakon Nakhon,17.21776813,104.05367810,North-Eastern
+58,สงขลา,Songkhla,7.12144921,100.59711730,Southern
+59,สตูล,Satun,6.70975586,99.96964468,Southern
+60,สมุทรปราการ,Samut Prakan,13.56996972,100.64217130,Central
+61,สมุทรสงคราม,Samut Songkhram,13.41328573,100.01359980,Central
+62,สมุทรสาคร,Samut Sakhon,13.54127587,100.23757070,Central
+63,สระแก้ว,Sa Kaeo,13.93481660,102.11753230,Eastern
+64,สระบุรี,Saraburi,14.51965372,100.91291310,Central
+65,สิงห์บุรี,Sing Buri,14.89977660,100.40594340,Central
+66,สุโขทัย,Sukhothai,17.02979747,99.79016207,Central
+67,สุพรรณบุรี,Suphan Buri,14.48999797,100.03598840,Central
+68,สุราษฎร์ธานี,Surat Thani,9.09185186,99.34511070,Southern
+69,สุรินทร์,Surin,14.86352832,103.49741640,North-Eastern
+70,หนองคาย,Nong Khai,17.83784340,102.78240880,North-Eastern
+71,หนองบัวลำภู,Nong Bua Lamphu,17.14267941,102.39224880,North-Eastern
+72,อ่างทอง,Ang Thong,14.57529987,100.45089070,Central
+73,อำนาจเจริญ,Amnat Charoen,15.89043098,104.61214850,North-Eastern
+74,อุดรธานี,Udon Thani,17.39801801,102.75948550,North-Eastern
+75,อุตรดิตถ์,Uttaradit,17.73326604,100.21515590,Northern
+76,อุทัยธานี,Uthai Thani,15.43741623,100.01356210,Central
+77,อุบลราชธานี,Ubon Ratchathani,15.30466535,104.82211150,North-Eastern
