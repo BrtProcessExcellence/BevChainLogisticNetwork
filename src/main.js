@@ -51,7 +51,7 @@ window.state = {
   isSidebarOpen: true,
   isTableExpanded: true,
   simState: 'input',
-  activeFilters: { heatMetric: 'quota', heatTheme: 'thermal', heatRadius: 35, displayMode: 'routes' }
+  activeFilters: { heatMetric: 'all', heatTheme: 'thermal', heatRadius: 35, displayMode: 'routes' }
 };
 
 window.currentFilteredData = [];
@@ -797,6 +797,12 @@ window.renderTrendChart = async function (syncTable = true) {
     weekday: 'trips/wk (avg)'
   };
   const volumeUnit = volumeUnitMap[selectedTimeframe] || 'trips';
+  window.currentTrendVolumeSummary = {
+    total: volumeAchievement,
+    available: backhaulOpportunity,
+    unit: volumeUnit
+  };
+  setTableVolumeSummary(volumeAchievement, backhaulOpportunity, volumeUnit);
   const actualDescription = document.getElementById('trend-stat-actual-description');
   if (actualDescription) {
     const descriptionMap = {
@@ -816,7 +822,6 @@ window.renderTrendChart = async function (syncTable = true) {
   );
 
   const rangeValueOptions = { maximumFractionDigits: 0 };
-  setBadgeHtml('trend-stat-min', actualPeriodSummary.minimumActualPerPeriod.toLocaleString('en-US', rangeValueOptions));
   setBadgeHtml('trend-stat-max', actualPeriodSummary.peakActualPerPeriod.toLocaleString('en-US', rangeValueOptions));
 
   setBadgeHtml('trend-stat-unit1', volumeUnit);
@@ -2307,9 +2312,9 @@ function resetMapFilters() {
   if (minTripsInput) minTripsInput.value = '';
 
   const metricEl = document.getElementById('filter-heat-metric');
-  if (metricEl) metricEl.value = 'quota';
+  if (metricEl) metricEl.value = 'all';
 
-  window.state.activeFilters.heatMetric = 'quota';
+  window.state.activeFilters.heatMetric = 'all';
   window.state.activeFilters.displayMode = 'routes';
 
   document.querySelectorAll('#display-mode-segmented .mode-btn').forEach((btn) => {
@@ -2389,6 +2394,25 @@ function groupRouteData(filteredData = [], trendSync = null) {
   return groupedRoutes;
 }
 
+function setTableVolumeSummary(total, available, unit) {
+  const fmt2 = (value) =>
+    (Number(value) || 0).toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    });
+  const values = {
+    'ops-total-volume': fmt2(total),
+    'ops-avail-volume': fmt2(available),
+    'ops-total-volume-unit': unit,
+    'ops-avail-volume-unit': unit
+  };
+
+  Object.entries(values).forEach(([id, value]) => {
+    const element = document.getElementById(id);
+    if (element) element.innerText = value;
+  });
+}
+
 function renderTable(filteredData = []) {
   const tbody = document.getElementById('table-body');
   if (!tbody) return;
@@ -2401,20 +2425,13 @@ function renderTable(filteredData = []) {
     const el = document.getElementById(id);
     if (el) el.innerText = text;
   };
-  const fmt2 = (val) =>
-    (Number(val) || 0).toLocaleString('en-US', {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2
-    });
-
   if (routeKeys.length === 0) {
     tbody.innerHTML = `<tr><td colspan="7" class="p-6 text-center text-slate-500 font-sans">No routes found for the selected filters.</td></tr>`;
     setText('ops-count', '0');
     setText('ops-avail-groups', '0');
     setText('ops-unavail-groups', '0');
     setText('ops-avail-pct', '0.0%');
-    setText('ops-total-volume', '0.00');
-    setText('ops-avail-volume', '0.00');
+    setTableVolumeSummary(0, 0, 'trips/wk');
     document.getElementById('table-pagination').innerHTML = '';
     return;
   }
@@ -2447,8 +2464,14 @@ function renderTable(filteredData = []) {
   setText('ops-avail-groups', availRouteGroupsCount.toLocaleString());
   setText('ops-unavail-groups', unavailRouteGroupsCount.toLocaleString());
   setText('ops-avail-pct', `${availPct}%`);
-  setText('ops-total-volume', fmt2(totalTripsSum));
-  setText('ops-avail-volume', fmt2(totalAvailTripsSum));
+  const trendContainer = document.getElementById('trend-chart-container');
+  const trendSummary =
+    trendContainer && !trendContainer.classList.contains('hidden') ? window.currentTrendVolumeSummary : null;
+  if (trendSummary) {
+    setTableVolumeSummary(trendSummary.total, trendSummary.available, trendSummary.unit);
+  } else {
+    setTableVolumeSummary(totalTripsSum, totalAvailTripsSum, 'trips/wk');
+  }
 
   const tripHeaderHtml = trendSync
     ? `Sum Trip/Week <span class="block text-[9px] font-semibold text-orange-500 normal-case">(${trendSync.startStr} ~ ${trendSync.endStr})</span>`
