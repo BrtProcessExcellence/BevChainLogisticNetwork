@@ -344,7 +344,10 @@ function getTrendActiveRoutesAndFilterState(selectedTimeframe) {
   const allRoutes = window.globalRouteSheetData || [];
   if (selectedTimeframe !== 'year') {
     const filtered = Array.isArray(window.currentFilteredData) ? window.currentFilteredData : allRoutes;
-    const isUnfiltered = filtered.length === allRoutes.length;
+    // เทียบกับข้อมูลหลังกรองปี (selectedDashYear) เท่านั้น เพื่อไม่ให้การเลือกปีถูกนับเป็นตัวกรองเส้นทาง
+    // ไม่เช่นนั้นธุรกรรมที่ไม่มีเส้นทางตรงกันจะถูกตัดออกจากยอดรวมของกราฟโดยไม่ตั้งใจ
+    const yearBaseRoutes = getDashYearFilteredData(allRoutes);
+    const isUnfiltered = filtered.length === yearBaseRoutes.length;
     return { activeRoutes: filtered, hasAttributeFilters: !isUnfiltered };
   }
 
