@@ -1130,7 +1130,7 @@ function precomputeRouteData(routes) {
 
     const rowMatchKey = `${distinctKey}__${cleanCarrier}`;
     const fallbackMatchKey = [cleanOrigin, cleanCustomer, cleanProduct, cleanProv, cleanTruck, cleanCarrier].join('__');
-    const mapRouteKey = `${cleanOrigin}__${cleanShipTo}`;
+    const mapRouteKey = `${cleanOrigin}__${cleanProv}__${cleanZone}__${cleanShipTo}`;
 
     const searchIndex = [
       row.id || '',
