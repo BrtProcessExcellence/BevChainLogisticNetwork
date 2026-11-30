@@ -15,6 +15,14 @@ export const ORIGIN_WORKING_DAYS = {
   WNDC: 6
 };
 
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const validDateKeyCache = new Map();
+const weekdayCache = new Map();
+const weekStartCache = new Map();
+const isoWeekCache = new Map();
+const timeKeyCache = new Map();
+const peakMonthCache = new Map();
+
 export function getOriginWorkingDays(origin) {
   return (
     ORIGIN_WORKING_DAYS[
@@ -43,6 +51,16 @@ export function parseTrendDateKey(dateKey) {
   return date;
 }
 
+function isValidTrendDateKey(dateKey) {
+  if (!dateKey) return false;
+  let valid = validDateKeyCache.get(dateKey);
+  if (valid === undefined) {
+    valid = parseTrendDateKey(dateKey) !== null;
+    validDateKeyCache.set(dateKey, valid);
+  }
+  return valid;
+}
+
 export function getTrendTimeframe(startKey, endKey) {
   const start = parseTrendDateKey(startKey);
   const end = parseTrendDateKey(endKey);
@@ -66,23 +84,35 @@ export function formatTrendDateKey(date) {
 }
 
 export function getWeekStartDateStr(dateKey) {
-  const date = parseTrendDateKey(dateKey);
-  if (!date) return dateKey;
-
-  const daysSinceMonday = (date.getDay() + 6) % 7;
-  date.setDate(date.getDate() - daysSinceMonday);
-  return formatTrendDateKey(date);
+  let cached = weekStartCache.get(dateKey);
+  if (cached === undefined) {
+    const date = parseTrendDateKey(dateKey);
+    if (!date) {
+      cached = dateKey;
+    } else {
+      const daysSinceMonday = (date.getDay() + 6) % 7;
+      date.setDate(date.getDate() - daysSinceMonday);
+      cached = formatTrendDateKey(date);
+    }
+    weekStartCache.set(dateKey, cached);
+  }
+  return cached;
 }
 
 export function getTrendIsoWeekNumber(dateKey) {
-  const date = parseTrendDateKey(dateKey);
-  if (!date) return null;
+  if (isoWeekCache.has(dateKey)) return isoWeekCache.get(dateKey);
 
-  const isoDate = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
-  const dayOfWeek = isoDate.getUTCDay() || 7;
-  isoDate.setUTCDate(isoDate.getUTCDate() + 4 - dayOfWeek);
-  const yearStart = new Date(Date.UTC(isoDate.getUTCFullYear(), 0, 1));
-  return Math.ceil(((isoDate - yearStart) / 86400000 + 1) / 7);
+  const date = parseTrendDateKey(dateKey);
+  let weekNum = null;
+  if (date) {
+    const isoDate = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+    const dayOfWeek = isoDate.getUTCDay() || 7;
+    isoDate.setUTCDate(isoDate.getUTCDate() + 4 - dayOfWeek);
+    const yearStart = new Date(Date.UTC(isoDate.getUTCFullYear(), 0, 1));
+    weekNum = Math.ceil(((isoDate - yearStart) / 86400000 + 1) / 7);
+  }
+  isoWeekCache.set(dateKey, weekNum);
+  return weekNum;
 }
 
 export function isTrendOnPeakWeek(dateKey) {
@@ -91,10 +121,19 @@ export function isTrendOnPeakWeek(dateKey) {
 }
 
 export function isTrendOnPeakMonth(dateOrMonthKey) {
-  const match = /^\d{4}-(\d{2})/.exec(String(dateOrMonthKey || ''));
-  if (!match) return false;
-  const month = Number(match[1]);
-  return month === 3 || month === 4 || month === 11 || month === 12;
+  const key = String(dateOrMonthKey || '');
+  let cached = peakMonthCache.get(key);
+  if (cached === undefined) {
+    const match = /^\d{4}-(\d{2})/.exec(key);
+    if (!match) {
+      cached = false;
+    } else {
+      const month = Number(match[1]);
+      cached = month === 3 || month === 4 || month === 11 || month === 12;
+    }
+    peakMonthCache.set(key, cached);
+  }
+  return cached;
 }
 
 export function isTrendOnPeakForTimeframe(dateKey, timeframe) {
@@ -117,7 +156,7 @@ export function calculateTrendPlanBaseline({
   const rangeEnd = parseTrendDateKey(endKey);
   if (!rangeStart || !rangeEnd || startKey > endKey) return null;
 
-  const selectedWeekdays = weekdays || ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const selectedWeekdays = weekdays || WEEKDAYS;
   if (timeframe === 'weekday') {
     if (!selectedWeekdays.includes(bucketKey)) return null;
 
@@ -181,20 +220,29 @@ export function calculateTrendPlanBaseline({
 }
 
 export function getTrendTimeKey(dateKey, timeframe) {
-  if (!parseTrendDateKey(dateKey)) return null;
+  const cacheKey = `${dateKey}::${timeframe}`;
+  if (timeKeyCache.has(cacheKey)) return timeKeyCache.get(cacheKey);
 
-  if (timeframe === 'day') return dateKey;
-  if (timeframe === 'weekday') return getTrendWeekday(dateKey);
-  if (timeframe === 'week') return getWeekStartDateStr(dateKey);
-  if (timeframe === 'month') return dateKey.slice(0, 7);
-  if (timeframe === 'year') return dateKey.slice(0, 4);
-  return null;
+  let timeKey = null;
+  if (isValidTrendDateKey(dateKey)) {
+    if (timeframe === 'day') timeKey = dateKey;
+    else if (timeframe === 'weekday') timeKey = getTrendWeekday(dateKey);
+    else if (timeframe === 'week') timeKey = getWeekStartDateStr(dateKey);
+    else if (timeframe === 'month') timeKey = dateKey.slice(0, 7);
+    else if (timeframe === 'year') timeKey = dateKey.slice(0, 4);
+  }
+  timeKeyCache.set(cacheKey, timeKey);
+  return timeKey;
 }
 
 export function getTrendWeekday(dateKey) {
-  const date = parseTrendDateKey(dateKey);
-  if (!date) return null;
-  return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][date.getDay()];
+  let cached = weekdayCache.get(dateKey);
+  if (cached === undefined) {
+    const date = parseTrendDateKey(dateKey);
+    cached = date ? WEEKDAYS[date.getDay()] : null;
+    weekdayCache.set(dateKey, cached);
+  }
+  return cached;
 }
 
 export function aggregateTrendPlanByPeriod(
@@ -205,7 +253,19 @@ export function aggregateTrendPlanByPeriod(
   const rangeEnd = parseTrendDateKey(endKey);
   if (!rangeStart || !rangeEnd || startKey > endKey) return {};
 
-  const selectedWeekdays = weekdays || ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  // คำนวณผลรวมแผนรายสัปดาห์ครั้งเดียวก่อนเข้าลูปรายวัน
+  let sumTrips = 0;
+  let sumOnPeak = 0;
+  let sumOffPeak = 0;
+  for (let i = 0; i < routePlans.length; i++) {
+    const plan = routePlans[i];
+    const trips = plan.trips ?? 0;
+    sumTrips += trips;
+    sumOnPeak += plan.onPeak ?? trips;
+    sumOffPeak += plan.offPeak ?? trips;
+  }
+
+  const selectedWeekdays = weekdays || WEEKDAYS;
   const periods = {};
   const current = new Date(rangeStart);
 
@@ -218,16 +278,8 @@ export function aggregateTrendPlanByPeriod(
       const timeKey = getTrendTimeKey(dateKey, timeframe);
       if (timeKey) {
         const period = (periods[timeKey] ||= { baseline: 0 });
-
-        for (const plan of routePlans) {
-          const weeklyRate =
-            timeframe === 'month'
-              ? (plan.trips ?? 0)
-              : isOnPeak
-                ? (plan.onPeak ?? plan.trips ?? 0)
-                : (plan.offPeak ?? plan.trips ?? 0);
-          period.baseline += weeklyRate / 7;
-        }
+        const weeklyRate = timeframe === 'month' ? sumTrips : isOnPeak ? sumOnPeak : sumOffPeak;
+        period.baseline += weeklyRate / 7;
       }
     }
 
@@ -236,6 +288,7 @@ export function aggregateTrendPlanByPeriod(
 
   return periods;
 }
+
 export function getTrendSeasonalAverageSeries(periods) {
   const onPeakPeriods = periods.filter((period) => period.category === 'onPeak');
   const offPeakPeriods = periods.filter((period) => period.category === 'offPeak');
@@ -262,7 +315,6 @@ export function summarizeActualPeriods(values, coverages = null) {
   const totalActualTrips = values.reduce((sum, value) => sum + value, 0);
   const periodsWithData = values.filter((value) => value > 0);
 
-  // คำนวณจำนวน Period จริงตามสัดส่วนวันที่มีข้อมูล (ไม่ Fix จำนวนสัปดาห์)
   let effectivePeriods = periodsWithData.length;
   if (Array.isArray(coverages) && coverages.length === values.length) {
     const weightedSum = values.reduce((sum, value, idx) => {
@@ -454,7 +506,7 @@ export function generateTrendTimeKeysInRange(startKey, endKey, timeframe) {
   }
 
   if (timeframe === 'weekday') {
-    return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    return WEEKDAYS;
   }
 
   if (timeframe === 'month') {

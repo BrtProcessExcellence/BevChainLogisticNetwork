@@ -43,6 +43,14 @@ injectSpeedInsights();
 // 1. GLOBAL STATE & CONSTANTS
 // ==============================================================================
 const PAGE_SIZE = 50;
+const PRECOMPUTE_CHUNK_SIZE = 2000;
+const TREND_PRECOMPUTE_CHUNK_SIZE = 5000;
+let dashboardFilterData = [];
+let dashboardFiltersReady = false;
+let execProvinceFilterData = [];
+let execProvinceFilterPopulated = false;
+let populatedDashboardFilters = new Set();
+let routeTrendChartLoadPromise = null;
 
 window.state = {
   isDark: false,
@@ -117,6 +125,16 @@ function getActiveTrendSyncContext() {
     if (typeof window.isTrendOnPeakWeek === 'function') return window.isTrendOnPeakWeek(dateStr);
     return isTrendOnPeakWeek(dateStr);
   };
+  const dateLookup = new Map();
+  const getDateInfo = (dateStr) => {
+    if (!dateLookup.has(dateStr)) {
+      dateLookup.set(dateStr, {
+        weekday: getTrendWeekday(dateStr),
+        isPeak: checkIsPeak(dateStr)
+      });
+    }
+    return dateLookup.get(dateStr);
+  };
 
   let totalIncludedDays = 0;
   let peakIncludedDays = 0;
@@ -126,9 +144,8 @@ function getActiveTrendSyncContext() {
   const endD = parseTrendDateKey(endStr);
   while (curD && endD && curD <= endD) {
     const dStr = formatTrendDateKey(curD);
-    const dayName = getTrendWeekday(dStr);
+    const { weekday: dayName, isPeak } = getDateInfo(dStr);
     if (activeWeekdays.includes(dayName)) {
-      const isPeak = checkIsPeak(dStr);
       if ((isPeak && showOnPeak) || (!isPeak && showOffPeak)) {
         totalIncludedDays += 1;
         if (isPeak) peakIncludedDays += 1;
@@ -183,11 +200,10 @@ function getActiveTrendSyncContext() {
 
     for (let i = 0; i < txList.length; i++) {
       const tx = txList[i];
-      const isPeak = checkIsPeak(tx.d);
+      const { weekday: dayName, isPeak } = getDateInfo(tx.d);
       if (isPeak && !showOnPeak) continue;
       if (!isPeak && !showOffPeak) continue;
 
-      const dayName = getTrendWeekday(tx.d);
       if (!activeWeekdays.includes(dayName)) continue;
 
       totalActual += tx.v;
@@ -270,7 +286,7 @@ window.toggleTrendChart = function () {
     }, 300);
   }
 };
-function precomputeTrendData(trendRows) {
+async function precomputeTrendData(trendRows) {
   const routeTxIndex = {};
   const fallbackTxIndex = {};
   const boundsByYear = {
@@ -278,6 +294,7 @@ function precomputeTrendData(trendRows) {
     2025: { min: '', max: '' },
     2026: { min: '', max: '' }
   };
+  const cleanKeyPart = (value) => fastClean(value);
 
   if (!Array.isArray(trendRows) || trendRows.length === 0) {
     window.trendDateBoundsByYear = boundsByYear;
@@ -286,6 +303,7 @@ function precomputeTrendData(trendRows) {
   }
 
   for (let i = 0; i < trendRows.length; i++) {
+    if (i > 0 && i % TREND_PRECOMPUTE_CHUNK_SIZE === 0) await yieldToMain();
     const row = trendRows[i];
     const actualTrips = parseFloat(row.actual_trips);
     if (!actualTrips || actualTrips <= 0) continue;
@@ -306,22 +324,19 @@ function precomputeTrendData(trendRows) {
 
     let rowMatchKey = '';
     if (row.row_match_key) {
-      rowMatchKey = String(row.row_match_key)
-        .split('__')
-        .map((part) => cleanAllSpaces(part) || '-')
-        .join('__');
+      rowMatchKey = String(row.row_match_key).split('__').map(cleanKeyPart).join('__');
     } else {
       const destProv = row.province || '-';
       const shipTo = row.ship_to_desc && row.ship_to_desc !== '-' ? row.ship_to_desc : destProv;
       rowMatchKey = [
-        cleanAllSpaces(row.origin) || '-',
-        cleanAllSpaces(row.customer_name) || '-',
-        cleanAllSpaces(row.product_category) || '-',
-        cleanAllSpaces(destProv) || '-',
-        cleanAllSpaces(row.zone) || '-',
-        cleanAllSpaces(row.truck_type) || '-',
-        cleanAllSpaces(shipTo) || '-',
-        cleanAllSpaces(row.fwd_agent_desc) || '-'
+        cleanKeyPart(row.origin),
+        cleanKeyPart(row.customer_name),
+        cleanKeyPart(row.product_category),
+        cleanKeyPart(destProv),
+        cleanKeyPart(row.zone),
+        cleanKeyPart(row.truck_type),
+        cleanKeyPart(shipTo),
+        cleanKeyPart(row.fwd_agent_desc)
       ].join('__');
     }
 
@@ -434,7 +449,14 @@ window.renderTrendChart = async function (syncTable = true) {
 
   if (!window.globalTrendIndex) {
     chartEl.innerHTML = `<div class="flex items-center justify-center h-full text-xs text-slate-400 font-sans animate-pulse">Loading actual trip history...</div>`;
-    await ensureTrendDataLoaded();
+    try {
+      await ensureTrendDataLoaded();
+    } catch (error) {
+      console.error('[TREND ERROR] Failed to prepare trend data:', error);
+      chartEl.innerHTML = `<div class="flex items-center justify-center h-full text-xs text-rose-500 font-sans">Unable to load trend data.</div>`;
+      window.showToast('Unable to prepare trend data. Please try again.');
+      return;
+    }
     chartEl.innerHTML = '';
     if (window.routeTrendChart) {
       window.routeTrendChart.destroy();
@@ -559,6 +581,18 @@ window.renderTrendChart = async function (syncTable = true) {
     }
     return isTrendOnPeakWeek(dateOrKeyStr);
   };
+  const dateLookup = new Map();
+  const getDateInfo = (dateStr) => {
+    if (!dateLookup.has(dateStr)) {
+      dateLookup.set(dateStr, {
+        weekday: getTrendWeekday(dateStr),
+        isPeak: checkIsPeak(dateStr),
+        weekKey: getTrendTimeKey(dateStr, 'week'),
+        timeKey: getTrendTimeKey(dateStr, selectedTimeframe)
+      });
+    }
+    return dateLookup.get(dateStr);
+  };
 
   const weekdayCounts = { Sun: 0, Mon: 0, Tue: 0, Wed: 0, Thu: 0, Fri: 0, Sat: 0 };
   {
@@ -566,9 +600,9 @@ window.renderTrendChart = async function (syncTable = true) {
     const endD = parseTrendDateKey(endStr);
     while (curD && endD && curD <= endD) {
       const dStr = formatTrendDateKey(curD);
-      const isPeak = checkIsPeak(dStr);
+      const { isPeak } = getDateInfo(dStr);
       if ((isPeak && showOnPeak) || (!isPeak && showOffPeak)) {
-        weekdayCounts[getTrendWeekday(dStr)]++;
+        weekdayCounts[getDateInfo(dStr).weekday]++;
       }
       curD.setDate(curD.getDate() + 1);
     }
@@ -599,17 +633,13 @@ window.renderTrendChart = async function (syncTable = true) {
     txList.forEach((tx) => {
       if (tx.d < startStr || tx.d > endStr) return;
 
-      const isPeak = checkIsPeak(tx.d);
+      const { isPeak, weekday: dayName, weekKey: wkKey, timeKey } = getDateInfo(tx.d);
       if (isPeak && !showOnPeak) return;
       if (!isPeak && !showOffPeak) return;
 
-      const dayName = getTrendWeekday(tx.d);
       if (!activeWeekdays.includes(dayName)) return;
 
-      const wkKey = getTrendTimeKey(tx.d, 'week');
       if (wkKey) activeWeekSet.add(wkKey);
-
-      const timeKey = getTrendTimeKey(tx.d, selectedTimeframe);
       if (!timeKey) return;
 
       if (!timeGroupMap[timeKey]) timeGroupMap[timeKey] = { actual: 0, backhaul: 0 };
@@ -640,7 +670,7 @@ window.renderTrendChart = async function (syncTable = true) {
     let cur = new Date(dStart);
     while (cur <= dEnd) {
       const dateKey = formatTrendDateKey(cur);
-      if (activeWeekdays.includes(getTrendWeekday(dateKey))) displayKeys.push(dateKey);
+      if (activeWeekdays.includes(getDateInfo(dateKey).weekday)) displayKeys.push(dateKey);
       cur.setDate(cur.getDate() + 1);
     }
   } else if (selectedTimeframe === 'week') {
@@ -912,11 +942,18 @@ window.renderTrendChart = async function (syncTable = true) {
     legend: { show: true, position: 'top', horizontalAlign: 'left', fontSize: '11px', fontWeight: 700 }
   };
 
+  try {
+    await ensureApexChartsLoaded();
+  } catch (error) {
+    console.error('[CHART ERROR] Failed to load ApexCharts:', error);
+    window.showToast('Unable to load the trend chart. Please check your connection and try again.');
+    return;
+  }
+
   if (window.routeTrendChart) {
     window.routeTrendChart.updateOptions(options, false, true);
-    window.routeTrendChart.updateSeries(options.series);
   } else {
-    window.routeTrendChart = new ApexCharts(chartEl, options);
+    window.routeTrendChart = new window.ApexCharts(chartEl, options);
     window.routeTrendChart.render();
   }
 
@@ -956,6 +993,36 @@ function hideGlobalLoader() {
 }
 
 const yieldToMain = () => new Promise((resolve) => setTimeout(resolve, 15));
+
+async function precomputeRouteDataAsync(routes) {
+  if (!Array.isArray(routes) || routes.length === 0) return [];
+
+  const processed = [];
+  for (let start = 0; start < routes.length; start += PRECOMPUTE_CHUNK_SIZE) {
+    processed.push(...precomputeRouteData(routes.slice(start, start + PRECOMPUTE_CHUNK_SIZE)));
+    if (start + PRECOMPUTE_CHUNK_SIZE < routes.length) await yieldToMain();
+  }
+  return processed;
+}
+
+function ensureApexChartsLoaded() {
+  if (window.ApexCharts) return Promise.resolve();
+  if (routeTrendChartLoadPromise) return routeTrendChartLoadPromise;
+
+  routeTrendChartLoadPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/apexcharts';
+    script.async = true;
+    script.onload = () => (window.ApexCharts ? resolve() : reject(new Error('ApexCharts did not initialize')));
+    script.onerror = () => reject(new Error('Failed to load ApexCharts'));
+    document.head.appendChild(script);
+  }).catch((error) => {
+    routeTrendChartLoadPromise = null;
+    throw error;
+  });
+
+  return routeTrendChartLoadPromise;
+}
 
 function getDistinctKey(row) {
   if (!row) return '';
@@ -1117,11 +1184,12 @@ function precomputeRouteData(routes) {
 
 const cleanStrCache = new Map();
 function fastClean(val) {
-  if (!val) return '-';
+  if (val === null || val === undefined) return '-';
   const str = String(val);
   let cached = cleanStrCache.get(str);
   if (cached !== undefined) return cached;
   cached = str.replace(/\s+/g, '').trim().toLowerCase() || '-';
+  if (cleanStrCache.size > 20000) cleanStrCache.clear();
   cleanStrCache.set(str, cached);
   return cached;
 }
@@ -1132,13 +1200,16 @@ function ensureTrendDataLoaded() {
   if (trendPreloadPromise) return trendPreloadPromise;
 
   trendPreloadPromise = (async () => {
-    const rawTrend = await fetchRouteDailyTransactions();
-    await yieldToMain(); // คืนจังหวะให้หน้าเว็บไม่กระตุก
-    const { routeTxIndex, globalMaxDate } = precomputeTrendData(rawTrend);
-    window.globalTrendIndex = routeTxIndex;
-    window.globalMaxTrendDate = globalMaxDate;
-    window.globalProcessedTrendData = true;
-    trendPreloadPromise = null;
+    try {
+      const rawTrend = await fetchRouteDailyTransactions();
+      await yieldToMain();
+      const { routeTxIndex, globalMaxDate } = await precomputeTrendData(rawTrend);
+      window.globalTrendIndex = routeTxIndex;
+      window.globalMaxTrendDate = globalMaxDate;
+      window.globalProcessedTrendData = true;
+    } finally {
+      trendPreloadPromise = null;
+    }
   })();
 
   return trendPreloadPromise;
@@ -1173,13 +1244,11 @@ window.initAppAfterLogin = async function () {
     showGlobalLoader('Loading route data...');
     await yieldToMain();
 
-    window.globalRouteSheetData = precomputeRouteData(Array.isArray(routeData) ? routeData : []);
+    window.globalRouteSheetData = await precomputeRouteDataAsync(Array.isArray(routeData) ? routeData : []);
 
     await yieldToMain();
     updateView();
     renderDashYearButtons(window.globalRouteSheetData);
-    populateDashboardFilters(getDashYearFilteredData(window.globalRouteSheetData));
-    await applyDynamicFilters();
     await updateExecutiveDashboard(window.globalRouteSheetData);
 
     setTimeout(() => {
@@ -1205,11 +1274,15 @@ async function forceRefreshRouteData() {
     window.globalTrendIndex = null;
     window.globalProcessedTrendData = null;
     const routeData = await fetchNewRouteSheet();
-    window.globalRouteSheetData = precomputeRouteData(Array.isArray(routeData) ? routeData : []);
+    window.globalRouteSheetData = await precomputeRouteDataAsync(Array.isArray(routeData) ? routeData : []);
     renderDashYearButtons(window.globalRouteSheetData);
-    populateDashboardFilters(getDashYearFilteredData(window.globalRouteSheetData));
-    await applyDynamicFilters();
-    if (window.state.activeMenuId === 'exec') await updateExecutiveDashboard(window.globalRouteSheetData);
+    dashboardFiltersReady = false;
+    if (window.state.activeMenuId === 'exec') {
+      await updateExecutiveDashboard(window.globalRouteSheetData);
+    } else {
+      populateDashboardFilters(getDashYearFilteredData(window.globalRouteSheetData));
+      await applyDynamicFilters();
+    }
 
     setTimeout(() => {
       if (typeof execMap !== 'undefined' && execMap) execMap.invalidateSize();
@@ -1264,6 +1337,9 @@ function switchMenu(id) {
   updateView();
 
   if (id === 'dashboard') {
+    if (!dashboardFiltersReady) {
+      populateDashboardFilters(getDashYearFilteredData(window.globalRouteSheetData || []));
+    }
     setTimeout(() => {
       if (typeof window.applyDynamicFilters === 'function') {
         window.applyDynamicFilters();
@@ -1366,7 +1442,16 @@ async function updateExecutiveDashboard(routes = []) {
   renderExecYearButtons(routes);
   const yearFilteredRoutes = getExecYearFilteredData(routes);
 
-  populateExecProvinceMultiSelect(yearFilteredRoutes);
+  execProvinceFilterData = yearFilteredRoutes;
+  execProvinceFilterPopulated = false;
+  const execProvinceDropdown = document.getElementById('dropdown-exec-province');
+  if (execProvinceDropdown) execProvinceDropdown.innerHTML = '';
+  const execProvinceLabel = document.getElementById('label-exec-province');
+  if (execProvinceLabel) execProvinceLabel.textContent = 'All Provinces';
+  if (execProvinceDropdown && !execProvinceDropdown.classList.contains('hidden')) {
+    populateExecProvinceMultiSelect(yearFilteredRoutes);
+    execProvinceFilterPopulated = true;
+  }
   updateExecNewOrderMappingSection(yearFilteredRoutes);
   updateExecAdvancedAnalytics(yearFilteredRoutes);
   if (typeof renderExecRouteHeatmap === 'function') {
@@ -2005,6 +2090,12 @@ function toggleCustomDropdown(dropdownId) {
     });
 
   if (isCurrentlyHidden && targetDropdown) {
+    if (dropdownId === 'dropdown-exec-province' && !execProvinceFilterPopulated) {
+      populateExecProvinceMultiSelect(execProvinceFilterData);
+      execProvinceFilterPopulated = true;
+    } else if (dropdownId.startsWith('dropdown-filter-')) {
+      populateDashboardFilter(dropdownId.slice('dropdown-'.length));
+    }
     targetDropdown.classList.remove('hidden');
     const icon = targetDropdown.closest('.custom-select-container')?.querySelector('button svg, button i');
     if (icon) icon.classList.add('rotate-180', 'transition-transform', 'duration-200');
@@ -2149,51 +2240,82 @@ window.selectDashYear = async function (yearVal) {
   await applyDynamicFilters();
 };
 
+const DASHBOARD_FILTER_LABELS = {
+  'filter-origin-zone': 'All Origin Zones',
+  'filter-origin-dc': 'All Origin DCs',
+  'filter-carrier': 'All Carriers',
+  'filter-truck-type': 'All Truck Types',
+  'filter-dest-region': 'All Zones',
+  'filter-dest-province': 'All Provinces',
+  'filter-customer-type': 'All Types',
+  'filter-customer-name': 'All Customers',
+  'filter-shipto-desc': 'All Locations',
+  'filter-product-cat': 'All Categories'
+};
+
 function populateDashboardFilters(data) {
-  if (!data || data.length === 0) return;
+  dashboardFilterData = Array.isArray(data) ? data : [];
+  dashboardFiltersReady = true;
+  for (const filterId of populatedDashboardFilters) {
+    const container = document.getElementById(`dropdown-${filterId}`);
+    if (container) container.innerHTML = '';
+    updateFilterLabel(filterId, DASHBOARD_FILTER_LABELS[filterId]);
+  }
+  populatedDashboardFilters.clear();
+}
+
+function populateDashboardFilter(filterId) {
+  const defaultLabel = DASHBOARD_FILTER_LABELS[filterId];
+  if (!defaultLabel || populatedDashboardFilters.has(filterId)) return;
+
   const getUniqueValues = (keyEN) => {
     const set = new Set();
-    data.forEach((row) => {
+    dashboardFilterData.forEach((row) => {
       const val = String(row[keyEN] || '').trim();
       if (val && val !== 'undefined' && val !== '-') set.add(val);
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'th'));
   };
 
-  const updateSelectOptions = (filterId, options, defaultLabel = 'All') => {
-    const container = document.getElementById(`dropdown-${filterId}`);
-    if (!container) return;
-    let html = `
+  const container = document.getElementById(`dropdown-${filterId}`);
+  if (!container) return;
+  let html = `
       <div class="p-1 mb-1 border-b sticky top-0 bg-white dark:bg-zinc-900 z-10"><div class="relative"><i data-lucide="search" class="w-3 h-3 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400"></i><input type="text" placeholder="Search ${defaultLabel}..." oninput="window.filterDropdownList('${filterId}', this.value)" onclick="event.stopPropagation()" class="w-full pl-7 pr-2 py-1 rounded-lg text-[11px] border outline-none focus:border-orange-500 bg-slate-50 dark:bg-zinc-950 dark:border-slate-700"></div></div>
       <div id="list-${filterId}" class="max-h-44 overflow-y-auto custom-scrollbar flex flex-col gap-0.5"><label class="dropdown-item flex items-center gap-2.5 px-2.5 py-1.5 hover:bg-orange-50 dark:hover:bg-orange-500/10 rounded-lg cursor-pointer"><input type="checkbox" value="ALL" class="checkbox-${filterId} w-3.5 h-3.5 rounded border-slate-300 accent-[#f97316]" checked onchange="window.handleCheckboxChange('${filterId}', 'ALL')"><span class="text-xs font-bold">${defaultLabel}</span></label>
     `;
-    html += options
-      .map(
-        (opt) =>
-          `<label class="dropdown-item flex items-center gap-2.5 px-2.5 py-1.5 hover:bg-slate-50 dark:hover:bg-zinc-800/50 rounded-lg cursor-pointer"><input type="checkbox" value="${escapeAttr(opt)}" class="checkbox-${filterId} w-3.5 h-3.5 rounded border-slate-300 accent-[#f97316]" onchange="window.handleCheckboxChange('${filterId}', '${escapeAttr(opt)}')"><span class="text-xs truncate">${escapeHtml(opt)}</span></label>`
-      )
-      .join('');
-    html += `</div>`;
-    container.innerHTML = html;
-    updateFilterLabel(filterId, defaultLabel);
-    if (typeof window.lucide !== 'undefined') window.lucide.createIcons({ root: container });
-  };
-
-  const originLocations = Object.values(window.originLocationMap || {});
-  const uniqueOriginZones = [...new Set(originLocations.map((l) => l.zone).filter(Boolean))].sort((a, b) =>
-    a.localeCompare(b, 'th')
-  );
-
-  updateSelectOptions('filter-origin-zone', uniqueOriginZones, 'All Origin Zones');
-  updateSelectOptions('filter-origin-dc', getUniqueValues('origin'), 'All Origin DCs');
-  updateSelectOptions('filter-carrier', getUniqueValues('fwd_agent_desc'), 'All Carriers');
-  updateSelectOptions('filter-truck-type', getUniqueValues('truck_type'), 'All Truck Types');
-  updateSelectOptions('filter-dest-region', getUniqueValues('zone'), 'All Zones');
-  updateSelectOptions('filter-dest-province', getUniqueValues('province'), 'All Provinces');
-  updateSelectOptions('filter-customer-type', getUniqueValues('customer_type'), 'All Types');
-  updateSelectOptions('filter-customer-name', getUniqueValues('customer_name'), 'All Customers');
-  updateSelectOptions('filter-shipto-desc', getUniqueValues('ship_to_desc'), 'All Locations');
-  updateSelectOptions('filter-product-cat', getUniqueValues('product_category'), 'All Categories');
+  const options =
+    filterId === 'filter-origin-zone'
+      ? [
+          ...new Set(
+            Object.values(window.originLocationMap || {})
+              .map((location) => location.zone)
+              .filter(Boolean)
+          )
+        ].sort((a, b) => a.localeCompare(b, 'th'))
+      : getUniqueValues(
+          {
+            'filter-origin-dc': 'origin',
+            'filter-carrier': 'fwd_agent_desc',
+            'filter-truck-type': 'truck_type',
+            'filter-dest-region': 'zone',
+            'filter-dest-province': 'province',
+            'filter-customer-type': 'customer_type',
+            'filter-customer-name': 'customer_name',
+            'filter-shipto-desc': 'ship_to_desc',
+            'filter-product-cat': 'product_category'
+          }[filterId]
+        );
+  html += options
+    .map(
+      (opt) =>
+        `<label class="dropdown-item flex items-center gap-2.5 px-2.5 py-1.5 hover:bg-slate-50 dark:hover:bg-zinc-800/50 rounded-lg cursor-pointer"><input type="checkbox" value="${escapeAttr(opt)}" class="checkbox-${filterId} w-3.5 h-3.5 rounded border-slate-300 accent-[#f97316]" onchange="window.handleCheckboxChange('${filterId}', '${escapeAttr(opt)}')"><span class="text-xs truncate">${escapeHtml(opt)}</span></label>`
+    )
+    .join('');
+  html += `</div>`;
+  container.innerHTML = html;
+  populatedDashboardFilters.add(filterId);
+  updateFilterLabel(filterId, defaultLabel);
+  if (typeof window.lucide !== 'undefined') window.lucide.createIcons({ root: container });
 }
 
 async function applyDynamicFilters() {
@@ -2426,6 +2548,8 @@ function renderTable(filteredData = []) {
     if (el) el.innerText = text;
   };
   if (routeKeys.length === 0) {
+    window.currentGroupKeys = [];
+    window.currentGroupMap = {};
     tbody.innerHTML = `<tr><td colspan="7" class="p-6 text-center text-slate-500 font-sans">No routes found for the selected filters.</td></tr>`;
     setText('ops-count', '0');
     setText('ops-avail-groups', '0');
@@ -2490,6 +2614,14 @@ function renderTable(filteredData = []) {
   document.getElementById('table-head').innerHTML =
     `<tr class="text-[10px] uppercase tracking-wider border-b text-slate-500 border-slate-200 dark:text-slate-400 dark:border-slate-700 bg-slate-50/60 dark:bg-zinc-900/60 font-sans">${columns.map((col, i) => `<th class="${thClasses[i] || 'p-3 font-bold'}">${col}</th>`).join('')}</tr>`;
 
+  renderTablePage();
+}
+
+function renderTablePage() {
+  const tbody = document.getElementById('table-body');
+  if (!tbody) return;
+  const groupedRoutes = window.currentGroupMap;
+  const routeKeys = window.currentGroupKeys;
   const totalPages = Math.ceil(routeKeys.length / PAGE_SIZE);
   if (currentPage > totalPages) currentPage = 1;
   const startIndex = (currentPage - 1) * PAGE_SIZE;
@@ -2574,83 +2706,7 @@ function renderTable(filteredData = []) {
       </tr>
       <tr id="detail-${grp.id}" class="border-b border-slate-200 dark:border-slate-800 font-sans">
         <td colspan="7" class="p-0">
-          <div class="accordion-detail" id="content-${grp.id}">
-            <div class="p-4 pl-12 border-l-4 border-orange-500 m-3 rounded-2xl bg-slate-50/80 dark:bg-zinc-950/80 shadow-inner">
-              <h4 class="text-xs font-bold mb-2 text-slate-700 dark:text-slate-300">Carriers Details (${vendorCount})</h4>
-              <table class="w-full text-xs text-left border-collapse">
-                <thead class="text-slate-400 dark:text-slate-500 uppercase text-[10px] tracking-wider border-b border-slate-200 dark:border-slate-800">
-                  <tr>
-                    <th class="py-2 px-3 font-bold w-1/4">Carrier Name</th>
-                    <th class="py-2 px-2 font-bold text-center w-20">Avg Trip</th>
-                    <th class="py-2 px-2 font-bold text-center w-20">Off Peak</th>
-                    <th class="py-2 px-2 font-bold text-center w-20">Peak</th>
-                    <th class="py-2 px-3 font-bold text-center w-28">Available Capacity</th>
-                    <th class="py-2 px-3 font-bold text-center w-28">Available Trips/Wk</th>
-                    <th class="py-2 px-3 font-bold text-center">Available Proportion</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-slate-200/60 dark:divide-slate-800/60 text-slate-700 dark:text-slate-300">
-                  ${grp.vendors
-                    .map((v) => {
-                      const vp = v._parsed;
-                      const sm = v._syncMetrics;
-                      const fwdAgentName = v.fwd_agent_desc || '-';
-                      const vOutsideRoute = String(v.brf_outside_route || '').trim();
-                      const vTrip = sm.trips;
-                      const vOffPeak = sm.offPeak;
-                      const vPeak = sm.peak;
-                      const vendorAvailablePct = vp ? vp.availPct : Math.max(0, 100 - parseNum(v.pct_total, 0));
-                      const vendorAvailTrips = sm.availTrips;
-                      const isFull = vendorAvailablePct === 0;
-                      const bVal = parseNum(v.pct_boonrawd || v['%รับงานต่อสำหรับงานบุญรอด'], 0);
-                      const oVal = parseNum(v.pct_own || v['%รับงานต่องานของผู้รับเหมาเอง'], 0);
-                      const extVal = parseNum(v.pct_brf_outside || v['%รับงานต่อ สำหรับงานนอกของ BRF'], 0);
-                      const pltVal = vp ? vp.palletsReturn : parseNum(v.pallets_return ?? v['Pallets Return'], 0);
-                      const vendorBadgeColor = isFull
-                        ? 'bg-rose-50 text-rose-600 border border-rose-200'
-                        : 'bg-emerald-50 text-emerald-600 border border-emerald-200';
-
-                      return `
-                      <tr class="hover:bg-slate-100/60 dark:hover:bg-zinc-900/60 transition-colors">
-                        <td class="py-3 px-3 font-bold text-slate-800 dark:text-slate-200">
-                          ${escapeHtml(fwdAgentName)}${vOutsideRoute && vOutsideRoute !== '-' ? `<span class="block text-[10px] text-slate-400 font-normal mt-0.5">เส้นทางนอก BRF: ${escapeHtml(vOutsideRoute)}</span>` : ''}
-                        </td>
-                        <td class="py-3 px-2 text-center font-Sarabun font-bold">${formatNum(vTrip)}</td>
-                        <td class="py-3 px-2 text-center font-Sarabun text-slate-500">${formatNum(vOffPeak)}</td>
-                        <td class="py-3 px-2 text-center font-Sarabun text-slate-500">${formatNum(vPeak)}</td>
-                        <td class="py-3 px-3 text-center">
-                          <span class="px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center whitespace-nowrap ${vendorBadgeColor}">
-                            <span class="w-1.5 h-1.5 rounded-full shrink-0 mr-1.5 ${isFull ? 'bg-rose-500 animate-pulse' : 'bg-emerald-500'}"></span>
-                            ${Math.round(vendorAvailablePct)}%
-                          </span>
-                        </td>
-                        <td class="py-3 px-3 text-center font-Sarabun font-bold text-slate-700 dark:text-slate-300">
-                          ${formatNum(vendorAvailTrips, 1)}
-                        </td>
-                        <td class="py-3 px-4">
-                          <div class="max-w-xs mx-auto space-y-1">
-                            <div class="w-full bg-slate-200 dark:bg-zinc-800 h-2 rounded-full overflow-hidden flex shadow-inner">
-                              <div class="bg-blue-500 h-full transition-all" style="width: ${bVal}%" title="BRT ${bVal}%"></div>
-                              <div class="bg-emerald-500 h-full transition-all" style="width: ${oVal}%" title="Own ${oVal}%"></div>
-                              <div class="bg-amber-500 h-full transition-all" style="width: ${extVal}%" title="Ext ${extVal}%"></div>
-                              <div class="bg-purple-500 h-full transition-all" style="width: ${pltVal}%" title="Pallets Return ${pltVal}%"></div>
-                            </div>
-                            <div class="flex justify-between gap-1.5 text-[10px] font-Sarabun text-slate-500 dark:text-slate-400 px-0.5 whitespace-nowrap">
-                              <span class="text-blue-500 font-semibold">BRT ${bVal}%</span>
-                              <span class="text-emerald-500 font-semibold">Own ${oVal}%</span>
-                              <span class="text-amber-500 font-semibold">Ext ${extVal}%</span>
-                              <span class="text-purple-500 font-semibold" title="Pallets Return">Plt ${pltVal}%</span>
-                            </div>
-                          </div>
-                        </td>
-                      </tr>
-                    `;
-                    })
-                    .join('')}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          <div class="accordion-detail" id="content-${grp.id}" data-loaded="false"></div>
         </td>
       </tr>
     `;
@@ -2659,6 +2715,80 @@ function renderTable(filteredData = []) {
   tbody.innerHTML = html;
   renderPaginationControls(totalPages, routeKeys.length);
   if (typeof window.lucide !== 'undefined') window.lucide.createIcons({ root: tbody });
+}
+
+function buildCarrierDetailsHtml(group) {
+  const vendorRows = group.vendors
+    .map((vendor) => {
+      const parsed = vendor._parsed;
+      const metrics = vendor._syncMetrics;
+      const carrierName = vendor.fwd_agent_desc || '-';
+      const outsideRoute = String(vendor.brf_outside_route || '').trim();
+      const availablePct = parsed ? parsed.availPct : Math.max(0, 100 - parseNum(vendor.pct_total, 0));
+      const isFull = availablePct === 0;
+      const boonrawdPct = parseNum(vendor.pct_boonrawd || vendor['%รับงานต่อสำหรับงานบุญรอด'], 0);
+      const ownPct = parseNum(vendor.pct_own || vendor['%รับงานต่องานของผู้รับเหมาเอง'], 0);
+      const outsidePct = parseNum(vendor.pct_brf_outside || vendor['%รับงานต่อ สำหรับงานนอกของ BRF'], 0);
+      const palletsPct = parsed ? parsed.palletsReturn : parseNum(vendor.pallets_return ?? vendor['Pallets Return'], 0);
+      const badgeColor = isFull
+        ? 'bg-rose-50 text-rose-600 border border-rose-200'
+        : 'bg-emerald-50 text-emerald-600 border border-emerald-200';
+
+      return `
+        <tr class="hover:bg-slate-100/60 dark:hover:bg-zinc-900/60 transition-colors">
+          <td class="py-3 px-3 font-bold text-slate-800 dark:text-slate-200">
+            ${escapeHtml(carrierName)}${outsideRoute && outsideRoute !== '-' ? `<span class="block text-[10px] text-slate-400 font-normal mt-0.5">เส้นทางนอก BRF: ${escapeHtml(outsideRoute)}</span>` : ''}
+          </td>
+          <td class="py-3 px-2 text-center font-Sarabun font-bold">${formatNum(metrics.trips)}</td>
+          <td class="py-3 px-2 text-center font-Sarabun text-slate-500">${formatNum(metrics.offPeak)}</td>
+          <td class="py-3 px-2 text-center font-Sarabun text-slate-500">${formatNum(metrics.peak)}</td>
+          <td class="py-3 px-3 text-center">
+            <span class="px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center whitespace-nowrap ${badgeColor}">
+              <span class="w-1.5 h-1.5 rounded-full shrink-0 mr-1.5 ${isFull ? 'bg-rose-500 animate-pulse' : 'bg-emerald-500'}"></span>
+              ${Math.round(availablePct)}%
+            </span>
+          </td>
+          <td class="py-3 px-3 text-center font-Sarabun font-bold text-slate-700 dark:text-slate-300">${formatNum(metrics.availTrips, 1)}</td>
+          <td class="py-3 px-4">
+            <div class="max-w-xs mx-auto space-y-1">
+              <div class="w-full bg-slate-200 dark:bg-zinc-800 h-2 rounded-full overflow-hidden flex shadow-inner">
+                <div class="bg-blue-500 h-full transition-all" style="width: ${boonrawdPct}%" title="BRT ${boonrawdPct}%"></div>
+                <div class="bg-emerald-500 h-full transition-all" style="width: ${ownPct}%" title="Own ${ownPct}%"></div>
+                <div class="bg-amber-500 h-full transition-all" style="width: ${outsidePct}%" title="Ext ${outsidePct}%"></div>
+                <div class="bg-purple-500 h-full transition-all" style="width: ${palletsPct}%" title="Pallets Return ${palletsPct}%"></div>
+              </div>
+              <div class="flex justify-between gap-1.5 text-[10px] font-Sarabun text-slate-500 dark:text-slate-400 px-0.5 whitespace-nowrap">
+                <span class="text-blue-500 font-semibold">BRT ${boonrawdPct}%</span>
+                <span class="text-emerald-500 font-semibold">Own ${ownPct}%</span>
+                <span class="text-amber-500 font-semibold">Ext ${outsidePct}%</span>
+                <span class="text-purple-500 font-semibold" title="Pallets Return">Plt ${palletsPct}%</span>
+              </div>
+            </div>
+          </td>
+        </tr>`;
+    })
+    .join('');
+
+  return `
+    <div class="p-4 pl-12 border-l-4 border-orange-500 m-3 rounded-2xl bg-slate-50/80 dark:bg-zinc-950/80 shadow-inner">
+      <h4 class="text-xs font-bold mb-2 text-slate-700 dark:text-slate-300">Carriers Details (${group.vendors.length})</h4>
+      <table class="w-full text-xs text-left border-collapse">
+        <thead class="text-slate-400 dark:text-slate-500 uppercase text-[10px] tracking-wider border-b border-slate-200 dark:border-slate-800">
+          <tr>
+            <th class="py-2 px-3 font-bold w-1/4">Carrier Name</th>
+            <th class="py-2 px-2 font-bold text-center w-20">Avg Trip</th>
+            <th class="py-2 px-2 font-bold text-center w-20">Off Peak</th>
+            <th class="py-2 px-2 font-bold text-center w-20">Peak</th>
+            <th class="py-2 px-3 font-bold text-center w-28">Available Capacity</th>
+            <th class="py-2 px-3 font-bold text-center w-28">Available Trips/Wk</th>
+            <th class="py-2 px-3 font-bold text-center">Available Proportion</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-200/60 dark:divide-slate-800/60 text-slate-700 dark:text-slate-300">
+          ${vendorRows}
+        </tbody>
+      </table>
+    </div>`;
 }
 
 function renderPaginationControls(totalPages, totalItems) {
@@ -2680,15 +2810,26 @@ function renderPaginationControls(totalPages, totalItems) {
 
 function changePage(step) {
   currentPage += step;
-  renderTable(window.currentFilteredData);
+  renderTablePage();
 }
 
 function toggleRouteDetail(routeId) {
   const contentDiv = document.getElementById(`content-${routeId}`);
   const icon = document.getElementById(`icon-${routeId}`);
   if (contentDiv && icon) {
-    contentDiv.classList.toggle('expanded');
-    if (contentDiv.classList.contains('expanded')) {
+    const shouldExpand = !contentDiv.classList.contains('expanded');
+    if (shouldExpand && contentDiv.dataset.loaded !== 'true') {
+      const group = Object.values(window.currentGroupMap).find((route) => route.id === routeId);
+      if (!group) {
+        console.error(`[TABLE] Unable to find route group for detail row ${routeId}`);
+        return;
+      }
+      contentDiv.innerHTML = buildCarrierDetailsHtml(group);
+      contentDiv.dataset.loaded = 'true';
+    }
+
+    contentDiv.classList.toggle('expanded', shouldExpand);
+    if (shouldExpand) {
       contentDiv.style.maxHeight = contentDiv.scrollHeight + 'px';
       icon.style.transform = 'rotate(90deg)';
     } else {

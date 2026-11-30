@@ -11,43 +11,11 @@ const API_CONFIG = {
   },
   RPC: {
     EXEC_KPI: 'get_executive_summary_kpi'
-  },
-  ROUTE_COLUMNS: [
-    'id',
-    'origin',
-    'customer_name',
-    'customer_type',
-    'product_category',
-    'province',
-    'district',
-    'zone',
-    'truck_type',
-    'fwd_agent_desc',
-    'ship_to_party',
-    'ship_to_desc',
-    'total_trips',
-    'avg_trip_week',
-    'avg_trip_day',
-    'avg_off_peak',
-    'avg_peak',
-    'pct_brf_outside',
-    'brf_outside_route',
-    'pct_boonrawd',
-    'pct_own',
-    'pallets_return',
-    'pct_op',
-    'pct_total',
-    'dest_lat',
-    'dest_lng',
-    'is_exact_location'
-  ].join(',')
+  }
 };
 
 let inFlightRouteFetchPromise = null;
 
-// ==============================================================================
-// 💡 CENTRALIZED ERROR HANDLER
-// ==============================================================================
 function handleApiError(error, contextMessage) {
   console.error(`[API ERROR] ${contextMessage}:`, error);
   let userMsg = 'An error occurred while fetching data. Please try again.';
@@ -69,59 +37,64 @@ function handleApiError(error, contextMessage) {
 export function parseCoordinate(latVal, lngVal) {
   const lat = parseFloat(latVal);
   const lng = parseFloat(lngVal);
-  if (isNaN(lat) || isNaN(lng)) return null;
+  if (Number.isNaN(lat) || Number.isNaN(lng)) return null;
   return { lat, lng };
 }
 
 export async function fetchNewRouteSheet(limit = null) {
-  console.log('[API] 🚀 Start fetchNewRouteSheet()');
-  console.time('[API] ⏱️ fetchNewRouteSheet Duration');
-
   if (inFlightRouteFetchPromise) {
-    console.log('[API] ⏳ Promise already in flight, waiting...');
     return inFlightRouteFetchPromise;
   }
 
   inFlightRouteFetchPromise = (async () => {
     try {
       if (window.globalRouteSheetData && window.globalRouteSheetData.length > 0) {
-        console.timeEnd('[API] ⏱️ fetchNewRouteSheet Duration');
         return window.globalRouteSheetData;
       }
 
-      console.log('[API] 📡 Fetching fresh data from Supabase...');
       if (limit && typeof limit === 'number') {
         const { data, error } = await supabase.rpc(API_CONFIG.TABLES.ROUTES_VIEW, { p_limit: limit, p_offset: 0 });
         if (error) throw error;
         window.globalRouteSheetData = data || [];
-        console.timeEnd('[API] ⏱️ fetchNewRouteSheet Duration');
         return window.globalRouteSheetData;
       }
 
       const step = 15000;
-      let combinedData = [];
-      let from = 0;
-      let hasMore = true;
+      const firstRes = await supabase.rpc(API_CONFIG.TABLES.ROUTES_VIEW, { p_limit: step, p_offset: 0 });
+      if (firstRes.error) throw firstRes.error;
 
-      while (hasMore) {
-        const { data, error } = await supabase.rpc(API_CONFIG.TABLES.ROUTES_VIEW, { p_limit: step, p_offset: from });
-        if (error) throw error;
+      const firstChunk = firstRes.data || [];
+      const combinedData = [...firstChunk];
+      const pageSize = firstChunk.length;
 
-        if (data && data.length > 0) {
-          combinedData = combinedData.concat(data);
-          if (data.length < step) {
-            hasMore = false;
-          } else {
-            from += data.length;
+      if (pageSize > 0 && pageSize >= 1000) {
+        let from = pageSize;
+        let hasMore = true;
+        const concurrency = 4;
+
+        while (hasMore) {
+          const offsets = Array.from({ length: concurrency }, (_, idx) => from + idx * pageSize);
+          const responses = await Promise.all(
+            offsets.map((offset) =>
+              supabase.rpc(API_CONFIG.TABLES.ROUTES_VIEW, { p_limit: pageSize, p_offset: offset })
+            )
+          );
+
+          for (const res of responses) {
+            if (res.error) throw res.error;
+            const rows = res.data || [];
+            if (rows.length > 0) {
+              combinedData.push(...rows);
+            }
+            if (rows.length < pageSize) {
+              hasMore = false;
+            }
           }
-        } else {
-          hasMore = false;
+          from += concurrency * pageSize;
         }
       }
 
-      console.log(`[API] ✅ DB Fetch Complete. Total: ${combinedData.length} rows.`);
       window.globalRouteSheetData = combinedData;
-      console.timeEnd('[API] ⏱️ fetchNewRouteSheet Duration');
       return combinedData;
     } catch (err) {
       handleApiError(err, 'fetchNewRouteSheet');
@@ -135,9 +108,6 @@ export async function fetchNewRouteSheet(limit = null) {
 }
 
 export async function fetchExecProvinceSummary() {
-  console.log('[API] 🚀 Start fetchExecProvinceSummary()');
-  console.time('[API] ⏱️ fetchExecProvinceSummary Duration');
-
   const CACHE_KEY = 'cache_exec_summary';
   const stored = sessionStorage.getItem(CACHE_KEY);
 
@@ -145,7 +115,6 @@ export async function fetchExecProvinceSummary() {
     try {
       const parsed = JSON.parse(stored);
       window.execRouteSummaryData = parsed;
-      console.timeEnd('[API] ⏱️ fetchExecProvinceSummary Duration');
       return parsed;
     } catch (e) {
       sessionStorage.removeItem(CACHE_KEY);
@@ -154,7 +123,6 @@ export async function fetchExecProvinceSummary() {
 
   try {
     const { data, error } = await supabase.from(API_CONFIG.TABLES.EXEC_SUMMARY_VIEW).select('*');
-
     if (error) throw error;
     window.execRouteSummaryData = data || [];
 
@@ -164,7 +132,6 @@ export async function fetchExecProvinceSummary() {
       /* ignore storage error */
     }
 
-    console.timeEnd('[API] ⏱️ fetchExecProvinceSummary Duration');
     return window.execRouteSummaryData;
   } catch (err) {
     handleApiError(err, 'fetchExecProvinceSummary');
@@ -175,7 +142,6 @@ export async function fetchExecProvinceSummary() {
 export async function fetchOriginLocations() {
   try {
     const { data, error } = await supabase.from(API_CONFIG.TABLES.ORIGIN_LOCATIONS).select('*');
-
     if (error) throw error;
 
     const locationMap = {};
@@ -207,7 +173,6 @@ export async function fetchOriginLocations() {
 export async function fetchProvinceLocations() {
   try {
     const { data, error } = await supabase.from(API_CONFIG.TABLES.PROVINCE_LOCATIONS).select('*');
-
     if (error) throw error;
 
     const locationMap = {};
@@ -290,57 +255,61 @@ export async function fetchRouteDailyTransactions() {
 
   inFlightTrendFetchPromise = (async () => {
     try {
-      console.log('[API] 📈 Fetching historical trend data from Supabase...');
-      const step = 10000; // ลดจาก 50000 เพื่อป้องกัน 500 Statement Timeout บน mv_route_daily_compact
+      const step = 10000;
       const combinedData = [];
-      let from = 0;
-      let hasMore = true;
       let useCompactView = true;
-      let detectedServerLimit = null;
 
-      while (hasMore) {
-        const to = from + step - 1;
-        const targetRelation = useCompactView ? 'mv_route_daily_compact' : API_CONFIG.TABLES.DAILY_TRANSACTIONS;
-        const targetColumns = useCompactView
+      const fetchPage = async (fromOffset, batchLimit, compact) => {
+        const targetRelation = compact ? 'mv_route_daily_compact' : API_CONFIG.TABLES.DAILY_TRANSACTIONS;
+        const targetColumns = compact
           ? 'row_match_key,transaction_date,actual_trips'
           : 'origin,customer_name,customer_type,product_category,province,zone,truck_type,fwd_agent_desc,ship_to_desc,transaction_date,actual_trips';
 
-        const { data, error } = await supabase
+        return supabase
           .from(targetRelation)
           .select(targetColumns)
           .order('id', { ascending: true })
-          .range(from, to);
+          .range(fromOffset, fromOffset + batchLimit - 1);
+      };
 
-        if (error && useCompactView) {
-          console.warn('[API] ⚠️ mv_route_daily_compact fallback:', error.message);
-          useCompactView = false;
-          from = 0;
-          combinedData.length = 0;
-          detectedServerLimit = null;
-          continue;
-        }
+      // ดึงหน้าแรกเพื่อตรวจสอบขนาดชุดข้อมูลสูงสุดต่อ Request ของ Server
+      let firstRes = await fetchPage(0, step, true);
+      if (firstRes.error) {
+        console.warn('[API] ⚠️ mv_route_daily_compact fallback:', firstRes.error.message);
+        useCompactView = false;
+        firstRes = await fetchPage(0, step, false);
+      }
+      if (firstRes.error) throw firstRes.error;
 
-        if (error) throw error;
+      const firstRows = firstRes.data || [];
+      if (firstRows.length > 0) {
+        combinedData.push(...firstRows);
+        const pageSize = firstRows.length;
 
-        if (data && data.length > 0) {
-          combinedData.push(...data);
-          from += data.length;
+        if (pageSize >= 1000) {
+          let from = pageSize;
+          let hasMore = true;
+          const concurrency = 4;
 
-          if (detectedServerLimit === null) {
-            detectedServerLimit = data.length;
+          while (hasMore) {
+            const offsets = Array.from({ length: concurrency }, (_, idx) => from + idx * pageSize);
+            const responses = await Promise.all(offsets.map((offset) => fetchPage(offset, pageSize, useCompactView)));
+
+            for (const res of responses) {
+              if (res.error) throw res.error;
+              const rows = res.data || [];
+              if (rows.length > 0) {
+                combinedData.push(...rows);
+              }
+              if (rows.length < pageSize) {
+                hasMore = false;
+              }
+            }
+            from += concurrency * pageSize;
           }
-
-          if (data.length < 1000 || data.length < detectedServerLimit) {
-            hasMore = false;
-          }
-        } else {
-          hasMore = false;
         }
       }
 
-      console.log(
-        `[API] ✅ Trend Data Fetch Complete (${useCompactView ? 'Materialized Compact View' : 'Raw Table'}). Total: ${combinedData.length} rows.`
-      );
       window.globalTrendData = combinedData;
       return combinedData;
     } catch (err) {

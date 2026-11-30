@@ -44,19 +44,28 @@ function isDarkMode() {
 
 function parseSafeNum(val, defaultVal = 0) {
   if (val === null || val === undefined) return defaultVal;
+  if (typeof val === 'number') return Number.isNaN(val) ? defaultVal : val;
   const num = parseFloat(String(val).replace(/[,%]/g, '').trim());
-  return isNaN(num) ? defaultVal : num;
+  return Number.isNaN(num) ? defaultVal : num;
 }
 
+const cleanSpaceCache = new Map();
 function cleanAllSpaces(val) {
   if (val === null || val === undefined) return '';
-  return String(val).replace(/\s+/g, '').trim().toLowerCase();
+  const str = typeof val === 'string' ? val : String(val);
+  let cached = cleanSpaceCache.get(str);
+  if (cached === undefined) {
+    cached = str.replace(/\s+/g, '').trim().toLowerCase();
+    if (cleanSpaceCache.size > 15000) cleanSpaceCache.clear();
+    cleanSpaceCache.set(str, cached);
+  }
+  return cached;
 }
 
 function isValidThailandCoord(lat, lng) {
   const numLat = parseFloat(lat);
   const numLng = parseFloat(lng);
-  if (isNaN(numLat) || isNaN(numLng)) return false;
+  if (Number.isNaN(numLat) || Number.isNaN(numLng)) return false;
   return numLat >= 5.5 && numLat <= 20.5 && numLng >= 97.0 && numLng <= 106.0;
 }
 
@@ -78,9 +87,10 @@ function getCurvePoints(lat1, lng1, lat2, lng2, offset = 0) {
   const ctrlLng = midLng + dLat * offset;
 
   points.push([lat1, lng1]);
-  for (let t = 0.1; t < 0.9; t += 0.1) {
-    const lat = (1 - t) * (1 - t) * lat1 + 2 * (1 - t) * t * ctrlLat + t * t * lat2;
-    const lng = (1 - t) * (1 - t) * lng1 + 2 * (1 - t) * t * ctrlLng + t * t * lng2;
+  for (let t = 0.15; t < 0.9; t += 0.15) {
+    const inv = 1 - t;
+    const lat = inv * inv * lat1 + 2 * inv * t * ctrlLat + t * t * lat2;
+    const lng = inv * inv * lng1 + 2 * inv * t * ctrlLng + t * t * lng2;
     points.push([lat, lng]);
   }
   points.push([lat2, lng2]);
@@ -90,10 +100,7 @@ function getCurvePoints(lat1, lng1, lat2, lng2, offset = 0) {
 // ==============================================================================
 // 2. MAP INITIALIZATION & TILES
 // ==============================================================================
-// หาฟังก์ชัน initMaps() แล้วแก้โค้ดให้เอาส่วนของ map-simulation ออกไป
 export function initMaps() {
-  console.debug('[MAP] initMaps started');
-
   const mapOptions = {
     zoomControl: false,
     attributionControl: false,
@@ -181,7 +188,7 @@ function resolveDestinationCoords(rowOrDesc, provinceFallback = '') {
   if (typeof rowOrDesc === 'object') {
     const lat = parseFloat(rowOrDesc.dest_lat || rowOrDesc.lat);
     const lng = parseFloat(rowOrDesc.dest_lng || rowOrDesc.lng);
-    if (!isNaN(lat) && !isNaN(lng) && isValidThailandCoord(lat, lng)) return [lat, lng];
+    if (!Number.isNaN(lat) && !Number.isNaN(lng) && isValidThailandCoord(lat, lng)) return [lat, lng];
   }
   const province =
     typeof rowOrDesc === 'object'
@@ -235,31 +242,14 @@ let currentSelectedZone = null;
 let execRenderToken = 0;
 
 async function loadThailandGeoJSON() {
-  const CACHE_KEY = 'cache_thailand_geojson';
   if (cachedThailandGeoJSON) return cachedThailandGeoJSON;
   if (geoJsonLoadingPromise) return geoJsonLoadingPromise;
-
-  const storedGeoJson = sessionStorage.getItem(CACHE_KEY);
-  if (storedGeoJson) {
-    try {
-      cachedThailandGeoJSON = JSON.parse(storedGeoJson);
-      return cachedThailandGeoJSON;
-    } catch (e) {
-      sessionStorage.removeItem(CACHE_KEY);
-    }
-  }
 
   geoJsonLoadingPromise = (async () => {
     try {
       const res = await fetch('/data/thailand.json');
       if (res.ok) {
-        const data = await res.json();
-        cachedThailandGeoJSON = data;
-        try {
-          sessionStorage.setItem(CACHE_KEY, JSON.stringify(data));
-        } catch (e) {
-          /* ignore */
-        }
+        cachedThailandGeoJSON = await res.json();
         return cachedThailandGeoJSON;
       }
     } catch (err) {
@@ -274,13 +264,7 @@ async function loadThailandGeoJSON() {
       try {
         const cdnRes = await fetch(url);
         if (cdnRes.ok) {
-          const data = await cdnRes.json();
-          cachedThailandGeoJSON = data;
-          try {
-            sessionStorage.setItem(CACHE_KEY, JSON.stringify(data));
-          } catch (_) {
-            /* ignore */
-          }
+          cachedThailandGeoJSON = await cdnRes.json();
           return cachedThailandGeoJSON;
         }
       } catch (err) {
@@ -298,7 +282,7 @@ async function loadThailandGeoJSON() {
 }
 
 function getExecChoroplethColor(availPct) {
-  if (availPct === null || availPct === undefined || isNaN(availPct)) return '#94a3b8';
+  if (availPct === null || availPct === undefined || Number.isNaN(availPct)) return '#94a3b8';
   const val = Number(availPct);
   if (val === 0) return '#000000';
   if (val <= 30) return '#ef4444';
@@ -308,7 +292,7 @@ function getExecChoroplethColor(availPct) {
 
 function normalizeProvName(name) {
   if (!name || name === '-' || name === 'undefined') return '';
-  let str = String(name).trim();
+  const str = String(name).trim();
   if (['กรุงเทพฯ', 'กทม.', 'กทม', 'กรุงเทพ'].includes(str)) return 'กรุงเทพมหานคร';
   return str;
 }
@@ -345,10 +329,12 @@ export async function renderExecRouteHeatmap(data) {
     const rawProv = normalizeProvName(row['จังหวัด'] || row.province || row.province_th);
     if (!rawProv) return;
     const cleanProv = cleanAllSpaces(rawProv);
-    const trips = parseSafeNum(row['AVG Trip/Week'] || row.avg_trip_week || row.avg_trips, 0);
-    const pctTotal = parseSafeNum(row['รวม% รับงานต่อทั้งหมด(ห้ามเกิน100%)'] || row.pct_total, 0);
-    const availPct = Math.max(0, 100 - pctTotal);
-    const availTrips = trips * (availPct / 100);
+    const p = row._parsed;
+    const trips = p ? p.trips : parseSafeNum(row['AVG Trip/Week'] || row.avg_trip_week || row.avg_trips, 0);
+    const availPct = p
+      ? p.availPct
+      : Math.max(0, 100 - parseSafeNum(row['รวม% รับงานต่อทั้งหมด(ห้ามเกิน100%)'] || row.pct_total, 0));
+    const availTrips = p ? p.availTrips : trips * (availPct / 100);
 
     if (!provMap[cleanProv])
       provMap[cleanProv] = { totalRoutes: 0, availRoutes: 0, totalTrips: 0, availTrips: 0, displayName: rawProv };
@@ -399,8 +385,9 @@ export async function renderExecRouteHeatmap(data) {
         layer._baseColor = getExecChoroplethColor(hasData ? availPct : null);
         layer._baseOpacity = hasData ? 0.75 : 0.2;
 
+        // สร้าง Tooltip แบบ Lazy เฉพาะตอน Hover
         layer.bindTooltip(
-          `
+          () => `
           <div class="px-2.5 py-1.5 min-w-[200px] font-sans">
             <strong class="text-slate-800 dark:text-white block font-bold text-xs border-b pb-1 mb-1.5 border-slate-200 dark:border-slate-700">${displayTitle}</strong>
             ${
@@ -560,7 +547,51 @@ function renderDashboardLayersByMode(filteredData = []) {
 
 let mapRenderRequestId = 0;
 
-function drawDashboardRoutes(filteredData = []) {
+function buildRouteTooltipHtml(route, lineColor, textColor, avgAvailPct) {
+  const carriersList = Array.from(route.uniqueCarriers);
+  const carriersHtml =
+    carriersList.length > 0
+      ? carriersList
+          .map(
+            (c) =>
+              `<div class="text-slate-800 dark:text-slate-200 font-bold leading-snug break-words text-right">• ${c}</div>`
+          )
+          .join('')
+      : '<span class="text-slate-400 text-right">-</span>';
+
+  return `
+    <div class="p-2 min-w-[260px] max-w-[320px] font-sans">
+      <div class="font-bold border-b pb-1 mb-1 border-slate-200 dark:border-slate-700 text-xs ${textColor}">
+        ${route.from} &rarr; ${route.to}
+      </div>
+      <div class="text-[11px] space-y-1.5 mt-1.5">
+        <div class="flex justify-between items-start bg-slate-50 dark:bg-zinc-800 p-2 rounded-lg gap-2">
+          <span class="text-slate-500 dark:text-slate-400 shrink-0 font-medium text-[10px]">Carriers (${carriersList.length}):</span>
+          <div class="flex flex-col gap-1 flex-1 min-w-0">${carriersHtml}</div>
+        </div>
+        <div class="flex justify-between items-center bg-slate-50 dark:bg-zinc-800 p-1.5 rounded-lg">
+          <span class="text-slate-500 dark:text-slate-400 font-medium">Sum Trip/Week:</span>
+          <strong class="text-slate-800 dark:text-slate-200 font-bold">${route.totalTrips.toFixed(2)} trips/wk</strong>
+        </div>
+        <div class="flex flex-col gap-1 bg-slate-50 dark:bg-zinc-800 p-1.5 rounded-lg">
+          <div class="flex justify-between items-center">
+            <span class="text-slate-500 dark:text-slate-400 font-medium">Available Backhaul:</span>
+            <strong class="font-black ${textColor}">${Math.round(avgAvailPct)}%</strong>
+          </div>
+          <div class="w-full bg-slate-200 dark:bg-zinc-700 h-1.5 rounded-full overflow-hidden mt-0.5">
+            <div class="h-full transition-all" style="width: ${Math.min(avgAvailPct, 100)}%; background-color: ${lineColor}"></div>
+          </div>
+          <div class="flex justify-between items-center text-[10px] mt-1 pt-1 border-t border-slate-200/50 dark:border-slate-700">
+            <span class="text-slate-400">Available Volume:</span>
+            <strong class="${textColor}">~${route.totalAvailTrips.toFixed(1)} trips/wk <span class="text-[9px] font-normal text-slate-400">(~${route.totalAvailTripsDay.toFixed(1)} trips/day)</span></strong>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+async function drawDashboardRoutes(filteredData = []) {
   if (!dashMap) return;
   const renderToken = ++mapRenderRequestId;
 
@@ -571,23 +602,25 @@ function drawDashboardRoutes(filteredData = []) {
   currentHighlightedKey = null;
 
   if (!filteredData.length) return;
-  const mapContainer = dashMap.getContainer();
-  if (mapContainer && (mapContainer.offsetWidth === 0 || mapContainer.offsetHeight === 0)) dashMap.invalidateSize();
+
+  const mapSize = dashMap.getSize();
+  if (mapSize.x === 0 || mapSize.y === 0) dashMap.invalidateSize();
 
   renderUniqueDCPins(filteredData, dashMap, dashLayerGrp);
 
   const routeMap = {};
   let maxTrips = 0;
 
-  filteredData.forEach((item) => {
+  for (let i = 0; i < filteredData.length; i++) {
+    const item = filteredData[i];
     const p = item._parsed;
-    if (!p) return;
+    if (!p) continue;
 
     const originName = String(item['ต้นทาง'] || item.origin || '').trim();
     const provName = String(item['จังหวัด'] || item.province || '').trim();
     let shipToDesc = String(item['Description(Ship-To (Outbound))'] || item.ship_to_desc || '').trim();
     if (!shipToDesc || shipToDesc === '-') shipToDesc = provName;
-    if (!originName || !shipToDesc) return;
+    if (!originName || !shipToDesc) continue;
 
     const routeKey = p.mapRouteKey;
     const tripVal = p.trips;
@@ -612,26 +645,29 @@ function drawDashboardRoutes(filteredData = []) {
       };
     }
 
-    routeMap[routeKey].totalTrips += tripVal;
-    routeMap[routeKey].totalAvailTrips += rowActualAvailTrips;
-    routeMap[routeKey].totalAvailTripsDay += rowActualAvailTripsDay;
-    routeMap[routeKey].sumPct += pctVal;
-    routeMap[routeKey].rowCount += 1;
+    const rEntry = routeMap[routeKey];
+    rEntry.totalTrips += tripVal;
+    rEntry.totalAvailTrips += rowActualAvailTrips;
+    rEntry.totalAvailTripsDay += rowActualAvailTripsDay;
+    rEntry.sumPct += pctVal;
+    rEntry.rowCount += 1;
 
     if (rawCarrier && rawCarrier !== '-' && rawCarrier !== 'ไม่ระบุ') {
       rawCarrier.split(/[,/|\n]+/).forEach((c) => {
         const clean = c.trim();
-        if (clean && clean !== '-' && clean !== 'ไม่ระบุ') routeMap[routeKey].uniqueCarriers.add(clean);
+        if (clean && clean !== '-' && clean !== 'ไม่ระบุ') rEntry.uniqueCarriers.add(clean);
       });
     }
-    if (routeMap[routeKey].totalTrips > maxTrips) maxTrips = routeMap[routeKey].totalTrips;
-  });
+    if (rEntry.totalTrips > maxTrips) maxTrips = rEntry.totalTrips;
+  }
 
+  const routesList = Object.values(routeMap);
   const allBoundsPoints = [];
   const isDarkTheme = isDarkMode();
+  const drawShadows = routesList.length <= 400;
+  const CHUNK_SIZE = 250;
 
-  Object.values(routeMap).forEach((route, index) => {
-    if (renderToken !== mapRenderRequestId) return;
+  const drawSingleRoute = (route, index) => {
     const originCoords = resolveLocationCoords(route.from);
     const destCoords = resolveDestinationCoords(
       route.rawRow || { 'Description(Ship-To (Outbound))': route.to, จังหวัด: route.province }
@@ -642,8 +678,10 @@ function drawDashboardRoutes(filteredData = []) {
       !destCoords ||
       !isValidThailandCoord(originCoords[0], originCoords[1]) ||
       !isValidThailandCoord(destCoords[0], destCoords[1])
-    )
+    ) {
       return;
+    }
+
     allBoundsPoints.push(originCoords, destCoords);
 
     const densityRatio = Math.sqrt(route.totalTrips / (maxTrips || 1));
@@ -653,8 +691,8 @@ function drawDashboardRoutes(filteredData = []) {
         ? (route.totalAvailTrips / route.totalTrips) * 100
         : Math.max(0, 100 - route.sumPct / (route.rowCount || 1));
 
-    let lineColor = '#10b981',
-      textColor = 'text-emerald-500';
+    let lineColor = '#10b981';
+    let textColor = 'text-emerald-500';
     if (avgAvailPct === 0) {
       lineColor = '#475569';
       textColor = 'text-slate-900 dark:text-slate-100 font-black';
@@ -673,13 +711,17 @@ function drawDashboardRoutes(filteredData = []) {
       destCoords[1],
       0.14 * (index % 2 === 0 ? 1 : -1)
     );
-    const shadowPolyline = L.polyline(curvePoints, {
-      renderer: routeCanvasRenderer,
-      color: isDarkTheme ? '#020617' : '#ffffff',
-      weight: lineWeight + 1.6,
-      opacity: isDarkTheme ? 0.45 : 0.7,
-      interactive: false
-    }).addTo(dashLayerGrp);
+
+    const shadowPolyline = drawShadows
+      ? L.polyline(curvePoints, {
+          renderer: routeCanvasRenderer,
+          color: isDarkTheme ? '#020617' : '#ffffff',
+          weight: lineWeight + 1.6,
+          opacity: isDarkTheme ? 0.45 : 0.7,
+          interactive: false
+        }).addTo(dashLayerGrp)
+      : null;
+
     const mainPolyline = L.polyline(curvePoints, {
       renderer: routeCanvasRenderer,
       color: lineColor,
@@ -688,6 +730,7 @@ function drawDashboardRoutes(filteredData = []) {
       lineCap: 'round',
       pane: 'routePane'
     }).addTo(dashLayerGrp);
+
     const destDotMarker = L.circleMarker(destCoords, {
       renderer: dotCanvasRenderer,
       radius: 3.2,
@@ -699,51 +742,10 @@ function drawDashboardRoutes(filteredData = []) {
       pane: 'destDotPane'
     }).addTo(dashLayerGrp);
 
-    const carriersList = Array.from(route.uniqueCarriers);
-    const carriersHtml =
-      carriersList.length > 0
-        ? carriersList
-            .map(
-              (c) =>
-                `<div class="text-slate-800 dark:text-slate-200 font-bold leading-snug break-words text-right">• ${c}</div>`
-            )
-            .join('')
-        : '<span class="text-slate-400 text-right">-</span>';
-
-    // 💡 ใช้งาน Tooltip แบบเต็มรูปแบบกลับมา
-    const tooltipHtml = `
-      <div class="p-2 min-w-[260px] max-w-[320px] font-sans">
-        <div class="font-bold border-b pb-1 mb-1 border-slate-200 dark:border-slate-700 text-xs ${textColor}">
-          ${route.from} &rarr; ${route.to}
-        </div>
-        <div class="text-[11px] space-y-1.5 mt-1.5">
-          <div class="flex justify-between items-start bg-slate-50 dark:bg-zinc-800 p-2 rounded-lg gap-2">
-            <span class="text-slate-500 dark:text-slate-400 shrink-0 font-medium text-[10px]">Carriers (${carriersList.length}):</span> 
-            <div class="flex flex-col gap-1 flex-1 min-w-0">${carriersHtml}</div>
-          </div>
-          <div class="flex justify-between items-center bg-slate-50 dark:bg-zinc-800 p-1.5 rounded-lg">
-            <span class="text-slate-500 dark:text-slate-400 font-medium">Sum Trip/Week:</span> 
-            <strong class="text-slate-800 dark:text-slate-200 font-bold">${route.totalTrips.toFixed(2)} trips/wk</strong>
-          </div>
-          <div class="flex flex-col gap-1 bg-slate-50 dark:bg-zinc-800 p-1.5 rounded-lg">
-            <div class="flex justify-between items-center">
-              <span class="text-slate-500 dark:text-slate-400 font-medium">Available Backhaul:</span> 
-              <strong class="font-black ${textColor}">${Math.round(avgAvailPct)}%</strong>
-            </div>
-            <div class="w-full bg-slate-200 dark:bg-zinc-700 h-1.5 rounded-full overflow-hidden mt-0.5">
-              <div class="h-full transition-all" style="width: ${Math.min(avgAvailPct, 100)}%; background-color: ${lineColor}"></div>
-            </div>
-            <div class="flex justify-between items-center text-[10px] mt-1 pt-1 border-t border-slate-200/50 dark:border-slate-700">
-              <span class="text-slate-400">Available Volume:</span>
-              <strong class="${textColor}">~${route.totalAvailTrips.toFixed(1)} trips/wk <span class="text-[9px] font-normal text-slate-400">(~${route.totalAvailTripsDay.toFixed(1)} trips/day)</span></strong>
-            </div>
-          </div>
-        </div>
-      </div>
-    `;
-
-    mainPolyline.bindTooltip(tooltipHtml, { sticky: true, className: 'custom-leaflet-tooltip' });
-    destDotMarker.bindTooltip(tooltipHtml, { sticky: true, className: 'custom-leaflet-tooltip' });
+    // Lazy Tooltip: สร้าง HTML เฉพาะเมื่อผู้ใช้เอาเมาส์ชี้
+    const tooltipFactory = () => buildRouteTooltipHtml(route, lineColor, textColor, avgAvailPct);
+    mainPolyline.bindTooltip(tooltipFactory, { sticky: true, className: 'custom-leaflet-tooltip' });
+    destDotMarker.bindTooltip(tooltipFactory, { sticky: true, className: 'custom-leaflet-tooltip' });
 
     const handleRouteClick = (e) => {
       L.DomEvent.stopPropagation(e);
@@ -761,12 +763,26 @@ function drawDashboardRoutes(filteredData = []) {
       baseOpacity: 0.92,
       color: lineColor
     };
-  });
+  };
+
+  for (let i = 0; i < routesList.length; i += CHUNK_SIZE) {
+    if (renderToken !== mapRenderRequestId) return;
+    const end = Math.min(i + CHUNK_SIZE, routesList.length);
+    for (let j = i; j < end; j++) {
+      drawSingleRoute(routesList[j], j);
+    }
+    if (end < routesList.length) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+  }
+
+  if (renderToken !== mapRenderRequestId) return;
 
   dashMap.off('click', resetMapRouteStyles);
   dashMap.on('click', resetMapRouteStyles);
-  if (allBoundsPoints.length > 0)
+  if (allBoundsPoints.length > 0) {
     dashMap.fitBounds(L.latLngBounds(allBoundsPoints), { padding: [60, 60], maxZoom: 10 });
+  }
 }
 
 export function highlightMapRoute(targetKey) {
@@ -781,7 +797,7 @@ export function highlightMapRoute(targetKey) {
     const item = routePolylineMap[key];
     if (key === targetKey) {
       item.main.setStyle({ color: item.color, weight: item.baseWeight + 2.5, opacity: 1.0 });
-      item.shadow.setStyle({ opacity: 0.85, weight: item.baseWeight + 4.5 });
+      if (item.shadow) item.shadow.setStyle({ opacity: 0.85, weight: item.baseWeight + 4.5 });
       item.main.bringToFront();
       if (item.destDot) {
         item.destDot.setRadius(5.5);
@@ -790,7 +806,7 @@ export function highlightMapRoute(targetKey) {
       }
     } else {
       item.main.setStyle({ opacity: 0.1, weight: Math.max(1, item.baseWeight * 0.6) });
-      item.shadow.setStyle({ opacity: 0.05 });
+      if (item.shadow) item.shadow.setStyle({ opacity: 0.05 });
       if (item.destDot) item.destDot.setStyle({ opacity: 0.15, fillOpacity: 0.15 });
     }
   });
@@ -807,7 +823,7 @@ export function resetMapRouteStyles() {
   Object.keys(routePolylineMap).forEach((key) => {
     const item = routePolylineMap[key];
     item.main.setStyle({ color: item.color, weight: item.baseWeight, opacity: item.baseOpacity });
-    item.shadow.setStyle({ opacity: 0.55, weight: item.baseWeight + 1.5 });
+    if (item.shadow) item.shadow.setStyle({ opacity: 0.55, weight: item.baseWeight + 1.5 });
     if (item.destDot) {
       item.destDot.setRadius(2.2);
       item.destDot.setStyle({ fillColor: item.color, color: '#ffffff', weight: 0.8, fillOpacity: 0.85, opacity: 0.9 });
@@ -870,7 +886,7 @@ function highlightRoutesByOrigin(originName, originCoords) {
     const item = routePolylineMap[key];
     if (key.startsWith(`${cleanTargetOrigin}__`)) {
       item.main.setStyle({ color: item.color, weight: item.baseWeight + 1.5, opacity: 1.0 });
-      item.shadow.setStyle({ opacity: 0.9, weight: item.baseWeight + 3.5 });
+      if (item.shadow) item.shadow.setStyle({ opacity: 0.9, weight: item.baseWeight + 3.5 });
       item.main.bringToFront();
       if (item.destDot) {
         item.destDot.setRadius(4.5);
@@ -880,7 +896,7 @@ function highlightRoutesByOrigin(originName, originCoords) {
       }
     } else {
       item.main.setStyle({ opacity: 0.05, weight: Math.max(1, item.baseWeight * 0.5) });
-      item.shadow.setStyle({ opacity: 0.01 });
+      if (item.shadow) item.shadow.setStyle({ opacity: 0.01 });
       if (item.destDot) item.destDot.setStyle({ opacity: 0.05, fillOpacity: 0.05 });
     }
   });
@@ -902,21 +918,12 @@ export function renderHeatmap(filteredData, metric, themeKey, radius) {
   }
   if (!dashMap || !dashMap.getContainer()) return;
 
-  const container = dashMap.getContainer();
   const mapSize = dashMap.getSize();
-  if (
-    container.offsetWidth === 0 ||
-    container.offsetHeight === 0 ||
-    mapSize.x === 0 ||
-    mapSize.y === 0 ||
-    !filteredData ||
-    filteredData.length === 0
-  )
-    return;
+  if (mapSize.x === 0 || mapSize.y === 0 || !filteredData || filteredData.length === 0) return;
 
-  let targetData = currentHighlightedOrigin
+  const targetData = currentHighlightedOrigin
     ? filteredData.filter((item) => {
-        const orig = cleanAllSpaces(item['ต้นทาง'] || item.origin || '');
+        const orig = item._parsed ? item._parsed.cleanOrigin : cleanAllSpaces(item['ต้นทาง'] || item.origin || '');
         return orig.includes(currentHighlightedOrigin);
       })
     : filteredData;
@@ -924,14 +931,15 @@ export function renderHeatmap(filteredData, metric, themeKey, radius) {
 
   const nodeWeightMap = {};
   targetData.forEach((item) => {
+    const p = item._parsed;
     const originCoords = resolveLocationCoords(item['ต้นทาง'] || item.origin);
     const destCoords = resolveDestinationCoords(item, item['จังหวัด'] || item.province);
     let w = 1.0;
-    if (metric === 'volume') {
-      const vol = parseSafeNum(item['AVG Trip/Week'] || item.avg_trip_week, 0);
+    if (metric === 'volume' || metric === 'density') {
+      const vol = p ? p.trips : parseSafeNum(item['AVG Trip/Week'] || item.avg_trip_week, 0);
       w = vol > 0 ? vol : 1;
     } else if (metric === 'quota') {
-      const pct = parseSafeNum(item['รวม% รับงานต่อทั้งหมด(ห้ามเกิน100%)'] || item.pct_total, 0);
+      const pct = p ? p.availPct : parseSafeNum(item['รวม% รับงานต่อทั้งหมด(ห้ามเกิน100%)'] || item.pct_total, 0);
       w = pct > 0 ? pct : 5;
     }
 

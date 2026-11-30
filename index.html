@@ -4,6 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>BevChain Transport Network Tool</title>
+    <meta
+      name="description"
+      content="BevChain logistics control tower for route capacity, backhaul availability, and transport trend analytics."
+    />
 
     <!-- Google Fonts: Sarabun -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -11,15 +15,28 @@
     <link
       href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700;800;900&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media = 'all'"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700;800;900&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
 
     <!-- Leaflet CSS & JS (ใส่ defer ไม่ให้บล็อกการวาดหน้าจอแรก) -->
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      media="print"
+      onload="this.media = 'all'"
+    />
+    <noscript><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" /></noscript>
     <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script defer src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
 
-    <!-- ApexCharts & Lucide Icons (ใส่ defer) -->
-    <script defer src="https://cdn.jsdelivr.net/npm/apexcharts"></script>
+    <!-- Lucide Icons -->
     <script defer src="https://unpkg.com/lucide@latest"></script>
 
     <!-- Custom CSS (Vite + Tailwind v4 จะคอมไพล์ตรงนี้ก่อนวาดหน้าจอ) -->
@@ -118,7 +135,7 @@
               <span class="text-white font-black text-lg">B</span>
             </div>
             <div class="flex flex-col whitespace-nowrap">
-              <h1 class="text-sm font-bold tracking-wide" data-i18n="appTitle">BevChain</h1>
+              <h2 class="text-sm font-bold tracking-wide" data-i18n="appTitle">BevChain</h2>
               <p class="text-[9px] text-orange-500 font-bold uppercase tracking-wider" data-i18n="appSub">
                 Transport Network Tool
               </p>
@@ -126,6 +143,8 @@
           </div>
           <button
             id="toggle-sidebar"
+            type="button"
+            aria-label="Toggle sidebar"
             class="p-1.5 rounded-lg transition-colors hover:bg-slate-200 text-slate-500 hover:text-slate-800 dark:hover:bg-slate-800 dark:text-slate-400 dark:hover:text-white"
           >
             <i data-lucide="chevron-left" class="w-4 h-4"></i>
@@ -161,6 +180,7 @@
               id="btn-logout"
               type="button"
               title="Log out"
+              aria-label="Log out"
               class="p-2 rounded-lg text-slate-400 hover:text-red-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0 cursor-pointer"
             >
               <i data-lucide="log-out" class="w-4 h-4"></i>
@@ -186,6 +206,7 @@
             <button
               onclick="forceRefreshRouteData()"
               title="รีเฟรชข้อมูลสดจากฐานข้อมูล"
+              aria-label="Refresh route data"
               class="p-2 rounded-full border bg-white border-slate-200 text-slate-600 dark:bg-zinc-950 dark:border-slate-700 dark:text-slate-300 hover:text-[#ff5e00] dark:hover:text-[#ff5e00] transition-colors cursor-pointer shadow-sm"
             >
               <i data-lucide="refresh-cw" class="w-4 h-4"></i>
@@ -198,6 +219,8 @@
             </button>
             <button
               id="btn-theme-toggle"
+              type="button"
+              aria-label="Toggle dark mode"
               class="p-2 rounded-full border w-9 h-9 flex justify-center items-center transition-colors bg-white border-slate-200 text-slate-600 dark:bg-zinc-950 dark:border-slate-700 dark:text-amber-400 hover:text-[#ff5e00]"
             >
               <i data-lucide="moon" class="w-4 h-4" id="theme-icon"></i>
@@ -512,18 +535,24 @@
                     <!-- Zoom Fix -->
                     <div class="absolute top-4 left-4 z-[500] flex flex-col gap-1 w-8 shadow-xl pointer-events-auto">
                       <button
+                        type="button"
+                        aria-label="Zoom in on executive map"
                         onclick="window.execMap.zoomIn()"
                         class="border p-1.5 rounded-t-lg transition-colors backdrop-blur-md bg-white/95 border-slate-200 text-slate-700 hover:bg-slate-50 dark:bg-zinc-900/95 dark:border-slate-800 dark:text-white dark:hover:bg-slate-700"
                       >
                         <i data-lucide="maximize" class="w-3.5 h-3.5"></i>
                       </button>
                       <button
+                        type="button"
+                        aria-label="Zoom out on executive map"
                         onclick="window.execMap.zoomOut()"
                         class="border-x border-y-0 p-1.5 transition-colors backdrop-blur-md bg-white/95 border-slate-200 text-slate-700 hover:bg-slate-50 dark:bg-zinc-900/95 dark:border-slate-800 dark:text-white dark:hover:bg-slate-700"
                       >
                         <i data-lucide="minimize" class="w-3.5 h-3.5"></i>
                       </button>
                       <button
+                        type="button"
+                        aria-label="Reset executive map view"
                         onclick="window.execMap.setView([13.75, 100.5], 5)"
                         class="border p-1.5 rounded-b-lg transition-colors backdrop-blur-md bg-white/95 border-slate-200 text-slate-700 hover:bg-slate-50 dark:bg-zinc-900/95 dark:border-slate-800 dark:text-white dark:hover:bg-slate-700"
                       >
@@ -1241,18 +1270,24 @@
               <!-- Map Zoom Controls -->
               <div class="pointer-events-auto flex flex-col gap-1 w-8 shadow-xl">
                 <button
+                  type="button"
+                  aria-label="Zoom in on route map"
                   onclick="window.dashMap.zoomIn()"
                   class="border p-1.5 rounded-t-lg transition-colors backdrop-blur-md bg-white/95 border-slate-200 text-slate-700 hover:bg-slate-50 dark:bg-zinc-900/95 dark:border-slate-800 dark:text-white dark:hover:bg-slate-700"
                 >
                   <i data-lucide="maximize" class="w-3.5 h-3.5"></i>
                 </button>
                 <button
+                  type="button"
+                  aria-label="Zoom out on route map"
                   onclick="window.dashMap.zoomOut()"
                   class="border-x border-y-0 p-1.5 transition-colors backdrop-blur-md bg-white/95 border-slate-200 text-slate-700 hover:bg-slate-50 dark:bg-zinc-900/95 dark:border-slate-800 dark:text-white dark:hover:bg-slate-700"
                 >
                   <i data-lucide="minimize" class="w-3.5 h-3.5"></i>
                 </button>
                 <button
+                  type="button"
+                  aria-label="Reset route map view"
                   onclick="window.dashMap.setView([13.75, 100.5], 6)"
                   class="border p-1.5 rounded-b-lg transition-colors backdrop-blur-md bg-white/95 border-slate-200 text-slate-700 hover:bg-slate-50 dark:bg-zinc-900/95 dark:border-slate-800 dark:text-white dark:hover:bg-slate-700"
                 >
@@ -1342,6 +1377,7 @@
                         <!-- Close Button -->
                         <button
                           onclick="window.toggleTrendChart()"
+                          aria-label="Close trend chart"
                           class="p-1 rounded hover:bg-slate-200 dark:hover:bg-zinc-800 text-slate-400 hover:text-red-500 transition-colors cursor-pointer"
                           title="Close trend chart"
                         >
@@ -1697,6 +1733,7 @@
           </div>
           <button
             onclick="closeShipmentModal()"
+            aria-label="Close shipment details"
             class="p-1.5 rounded-lg text-slate-400 hover:text-slate-800 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800"
           >
             <i data-lucide="x" class="w-5 h-5"></i>
