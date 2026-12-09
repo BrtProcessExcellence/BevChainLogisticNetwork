@@ -260,6 +260,7 @@ export const LOGISTICS_DICT = {
   กรุงเทพฯ: 'Bangkok',
   'กทม.': 'BKK',
   ประเภทรถ: 'Truck Type',
+  รถทุกประเภท: 'All Truck Types',
   '4 ล้อ': '4-Wheeler',
   'รถ 4 ล้อ': '4-Wheel Truck',
   '6 ล้อ': '6-Wheeler',

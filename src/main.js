@@ -1,4 +1,4 @@
-import { applySmartTranslation } from './config/constants.js';
+import { applySmartTranslation, t } from './config/constants.js';
 import { signInWithMicrosoft, signOutUser, initializeAuthSession, setLoginButtonState } from './services/auth.js';
 import {
   fetchNewRouteSheet,
@@ -414,11 +414,10 @@ function getTrendActiveRoutesAndFilterState(selectedTimeframe) {
   };
   const hasOriginZoneFilter = !isAll(selOriginZones);
 
-  const filteredAllYears = allRoutes.filter((row) => {
+  let filteredAllYears = allRoutes.filter((row) => {
     const p = row._parsed;
     if (!p) return false;
     if (p.availPct < minBackhaul || p.availPct > maxBackhaul) return false;
-    if (p.availTrips < minAvailTrips) return false;
     if (heatMetric === 'quota' && p.availPct <= 0) return false;
 
     if (!matchCriteria(selCarriers, p.cleanCarrier)) return false;
@@ -439,6 +438,10 @@ function getTrendActiveRoutesAndFilterState(selectedTimeframe) {
     if (searchKeyword && !p.searchIndex.includes(searchKeyword)) return false;
     return true;
   });
+
+  if (minAvailTrips > 0) {
+    filteredAllYears = filterByMinOriginProvinceOpTripsDay(filteredAllYears, minAvailTrips);
+  }
 
   return { activeRoutes: filteredAllYears, hasAttributeFilters: true };
 }
@@ -527,12 +530,23 @@ window.renderTrendChart = async function (syncTable = true) {
   const exactRowMap = {};
   const fallbackRowMap = {};
   const routePlans = [];
+  let planOpWeightedDaySum = 0;
+  let planOpPeakWeightedDaySum = 0;
+  let planOpOffPeakWeightedDaySum = 0;
 
   activeRoutes.forEach((r) => {
     const p = r._parsed;
     if (!p) return;
 
     const weight = Number(p.trips) || 0;
+    const tripsDay = Number(p.tripsDay) || 0;
+    const pctOp = Number(p.pctOp) || 0;
+    const planOpDay = tripsDay * (pctOp / 100);
+    const peakRatio = weight > 0 ? (Number(p.peakTrips) || 0) / weight : 1;
+    const offPeakRatio = weight > 0 ? (Number(p.offPeakTrips) || 0) / weight : 1;
+    planOpWeightedDaySum += planOpDay;
+    planOpPeakWeightedDaySum += planOpDay * peakRatio;
+    planOpOffPeakWeightedDaySum += planOpDay * offPeakRatio;
 
     if (!exactRowMap[p.rowMatchKey]) {
       exactRowMap[p.rowMatchKey] = { sumAvailPct: 0, count: 0, sumWeightedAvailPct: 0, sumWeight: 0 };
@@ -595,14 +609,18 @@ window.renderTrendChart = async function (syncTable = true) {
   };
 
   const weekdayCounts = { Sun: 0, Mon: 0, Tue: 0, Wed: 0, Thu: 0, Fri: 0, Sat: 0 };
+  const peakWeekdayCounts = { Sun: 0, Mon: 0, Tue: 0, Wed: 0, Thu: 0, Fri: 0, Sat: 0 };
+  const offPeakWeekdayCounts = { Sun: 0, Mon: 0, Tue: 0, Wed: 0, Thu: 0, Fri: 0, Sat: 0 };
   {
     let curD = parseTrendDateKey(startStr);
     const endD = parseTrendDateKey(endStr);
     while (curD && endD && curD <= endD) {
       const dStr = formatTrendDateKey(curD);
-      const { isPeak } = getDateInfo(dStr);
+      const { isPeak, weekday } = getDateInfo(dStr);
+      if (isPeak) peakWeekdayCounts[weekday]++;
+      else offPeakWeekdayCounts[weekday]++;
       if ((isPeak && showOnPeak) || (!isPeak && showOffPeak)) {
-        weekdayCounts[getDateInfo(dStr).weekday]++;
+        weekdayCounts[weekday]++;
       }
       curD.setDate(curD.getDate() + 1);
     }
@@ -800,7 +818,28 @@ window.renderTrendChart = async function (syncTable = true) {
   } else if (selectedTimeframe === 'day') {
     const workingDaysInRange = calendarWeeksCount * avgWorkingDaysPerWeek;
     volumeAchievement = workingDaysInRange > 0 ? sumActualPeriod / workingDaysInRange : 0;
-    backhaulOpportunity = workingDaysInRange > 0 ? sumBackhaulPeriod / workingDaysInRange : 0;
+    const selectedPeakDays = showOnPeak
+      ? activeWeekdays.reduce((sum, weekday) => sum + peakWeekdayCounts[weekday], 0)
+      : 0;
+    const selectedOffPeakDays = showOffPeak
+      ? activeWeekdays.reduce((sum, weekday) => sum + offPeakWeekdayCounts[weekday], 0)
+      : 0;
+    const selectedPlanDays = selectedPeakDays + selectedOffPeakDays;
+    const referencePeakDays = activeWeekdays.reduce((sum, weekday) => sum + peakWeekdayCounts[weekday], 0);
+    const referenceOffPeakDays = activeWeekdays.reduce((sum, weekday) => sum + offPeakWeekdayCounts[weekday], 0);
+    const referencePlanDays = referencePeakDays + referenceOffPeakDays;
+    const weightedPlanOp =
+      planOpPeakWeightedDaySum * selectedPeakDays + planOpOffPeakWeightedDaySum * selectedOffPeakDays;
+    const referenceWeightedPlanOp =
+      planOpPeakWeightedDaySum * referencePeakDays + planOpOffPeakWeightedDaySum * referenceOffPeakDays;
+    const combinedRatio =
+      referencePlanDays > 0 && referenceWeightedPlanOp > 0 && selectedPlanDays > 0
+        ? weightedPlanOp / selectedPlanDays / (referenceWeightedPlanOp / referencePlanDays)
+        : 0;
+    backhaulOpportunity =
+      selectedPlanDays > 0 && selectedPlanDays === referencePlanDays
+        ? planOpWeightedDaySum
+        : planOpWeightedDaySum * combinedRatio;
   } else if (selectedTimeframe === 'month') {
     const monthDivisor = activeMonthKeys.length || 1;
     volumeAchievement = sumActualPeriod / monthDivisor;
@@ -2064,7 +2103,7 @@ function updateFilterLabel(filterId, defaultLabel = 'All') {
     .filter((cb) => cb.checked && cb.value !== 'ALL')
     .map((cb) => cb.value);
   if (selected.length === 0) {
-    labelEl.innerText = defaultLabel;
+    labelEl.innerText = t(defaultLabel);
     labelEl.className = 'truncate text-slate-500 dark:text-slate-400 font-normal';
   } else if (selected.length === 1) {
     labelEl.innerText = selected[0];
@@ -2267,6 +2306,7 @@ function populateDashboardFilters(data) {
 function populateDashboardFilter(filterId) {
   const defaultLabel = DASHBOARD_FILTER_LABELS[filterId];
   if (!defaultLabel || populatedDashboardFilters.has(filterId)) return;
+  const translatedDefaultLabel = t(defaultLabel);
 
   const getUniqueValues = (keyEN) => {
     const set = new Set();
@@ -2280,8 +2320,8 @@ function populateDashboardFilter(filterId) {
   const container = document.getElementById(`dropdown-${filterId}`);
   if (!container) return;
   let html = `
-      <div class="p-1 mb-1 border-b sticky top-0 bg-white dark:bg-zinc-900 z-10"><div class="relative"><i data-lucide="search" class="w-3 h-3 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400"></i><input type="text" placeholder="Search ${defaultLabel}..." oninput="window.filterDropdownList('${filterId}', this.value)" onclick="event.stopPropagation()" class="w-full pl-7 pr-2 py-1 rounded-lg text-[11px] border outline-none focus:border-orange-500 bg-slate-50 dark:bg-zinc-950 dark:border-slate-700"></div></div>
-      <div id="list-${filterId}" class="max-h-44 overflow-y-auto custom-scrollbar flex flex-col gap-0.5"><label class="dropdown-item flex items-center gap-2.5 px-2.5 py-1.5 hover:bg-orange-50 dark:hover:bg-orange-500/10 rounded-lg cursor-pointer"><input type="checkbox" value="ALL" class="checkbox-${filterId} w-3.5 h-3.5 rounded border-slate-300 accent-[#f97316]" checked onchange="window.handleCheckboxChange('${filterId}', 'ALL')"><span class="text-xs font-bold">${defaultLabel}</span></label>
+      <div class="p-1 mb-1 border-b sticky top-0 bg-white dark:bg-zinc-900 z-10"><div class="relative"><i data-lucide="search" class="w-3 h-3 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400"></i><input type="text" placeholder="Search ${translatedDefaultLabel}..." oninput="window.filterDropdownList('${filterId}', this.value)" onclick="event.stopPropagation()" class="w-full pl-7 pr-2 py-1 rounded-lg text-[11px] border outline-none focus:border-orange-500 bg-slate-50 dark:bg-zinc-950 dark:border-slate-700"></div></div>
+      <div id="list-${filterId}" class="max-h-44 overflow-y-auto custom-scrollbar flex flex-col gap-0.5"><label class="dropdown-item flex items-center gap-2.5 px-2.5 py-1.5 hover:bg-orange-50 dark:hover:bg-orange-500/10 rounded-lg cursor-pointer"><input type="checkbox" value="ALL" class="checkbox-${filterId} w-3.5 h-3.5 rounded border-slate-300 accent-[#f97316]" checked onchange="window.handleCheckboxChange('${filterId}', 'ALL')"><span class="text-xs font-bold">${translatedDefaultLabel}</span></label>
     `;
   const options =
     filterId === 'filter-origin-zone'
@@ -2317,6 +2357,25 @@ function populateDashboardFilter(filterId) {
   updateFilterLabel(filterId, defaultLabel);
   if (typeof window.lucide !== 'undefined') window.lucide.createIcons({ root: container });
 }
+function filterByMinOriginProvinceOpTripsDay(rows, minTrips) {
+  if (!minTrips || minTrips <= 0) return rows;
+
+  const groupOpTripsDay = {};
+  rows.forEach((row) => {
+    const p = row._parsed;
+    if (!p) return;
+    const key = `${p.cleanOrigin}__${p.cleanProv}`;
+    const opTripsDay = (Number(p.tripsDay) || 0) * ((Number(p.pctOp) || 0) / 100);
+    groupOpTripsDay[key] = (groupOpTripsDay[key] || 0) + opTripsDay;
+  });
+
+  return rows.filter((row) => {
+    const p = row._parsed;
+    if (!p) return false;
+    const key = `${p.cleanOrigin}__${p.cleanProv}`;
+    return (groupOpTripsDay[key] || 0) >= minTrips;
+  });
+}
 
 async function applyDynamicFilters() {
   if (!window.globalRouteSheetData || window.globalRouteSheetData.length === 0) return;
@@ -2349,11 +2408,10 @@ async function applyDynamicFilters() {
   const hasOriginZoneFilter = !isAll(selOriginZones);
 
   const baseYearData = getDashYearFilteredData(window.globalRouteSheetData);
-  const filteredData = baseYearData.filter((row) => {
+  let filteredData = baseYearData.filter((row) => {
     const p = row._parsed;
     if (!p) return false;
     if (p.availPct < minBackhaul || p.availPct > maxBackhaul) return false;
-    if (p.availTrips < minAvailTrips) return false;
     if (heatMetric === 'quota' && p.availPct <= 0) return false;
 
     if (!matchCriteria(selCarriers, p.cleanCarrier)) return false;
@@ -2374,6 +2432,10 @@ async function applyDynamicFilters() {
     if (searchKeyword && !p.searchIndex.includes(searchKeyword)) return false;
     return true;
   });
+
+  if (minAvailTrips > 0) {
+    filteredData = filterByMinOriginProvinceOpTripsDay(filteredData, minAvailTrips);
+  }
 
   window.currentFilteredData = filteredData;
   currentPage = 1;

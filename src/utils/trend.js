@@ -29,7 +29,7 @@ export function getOriginWorkingDays(origin) {
       String(origin || '')
         .trim()
         .toUpperCase()
-    ] ?? 6
+    ] ?? 5.525
   );
 }
 
