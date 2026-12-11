@@ -71,6 +71,9 @@ window.currentGroupKeys = [];
 window.currentGroupMap = {};
 window.provinceLocationMap = {};
 window.originLocationMap = {};
+window.currentTableUnitLabel = 'Trip/Week';
+window.currentTableUnit = 'trips/wk';
+window.currentTableValueHeader = 'Avg Trip/Week';
 let currentPage = 1;
 
 let searchDebounceTimer = null;
@@ -101,6 +104,43 @@ window.toggleRouteDetail = toggleRouteDetail;
 window.highlightSubconRoute = highlightSubconRoute;
 window.routeTrendChart = null;
 
+function getFullDatasetCalendarDays() {
+  const yearKey = String(window.selectedDashYear || new Date().getFullYear()).toLowerCase();
+  const bounds = (window.trendDateBoundsByYear && window.trendDateBoundsByYear[yearKey]) || {};
+  const minStr = bounds.min || (yearKey === '2025' ? '2025-01-01' : '2026-01-01');
+  const maxStr = bounds.max || (yearKey === '2025' ? '2025-12-31' : '2026-09-30');
+  const start = parseTrendDateKey(minStr);
+  const end = parseTrendDateKey(maxStr);
+  if (!start || !end || start > end) return 273;
+  return Math.round((end - start) / 86400000) + 1;
+}
+
+function getDerivedPeriodBase(routes = [], fullCalendarDays = 273) {
+  let sumTotalTrips = 0;
+  let sumAvgTripDay = 0;
+  let sumAvgTripWeek = 0;
+
+  routes.forEach((r) => {
+    const p = r._parsed;
+    if (!p) return;
+    sumTotalTrips += Number(p.totalTrips) || 0;
+    sumAvgTripDay += Number(p.tripsDay) || 0;
+    sumAvgTripWeek += Number(p.trips) || 0;
+  });
+
+  const baseWeeks =
+    sumTotalTrips > 0 && sumAvgTripWeek > 0 ? sumTotalTrips / sumAvgTripWeek : Math.max(fullCalendarDays / 7, 1);
+
+  const baseWorkingDays =
+    sumTotalTrips > 0 && sumAvgTripDay > 0
+      ? sumTotalTrips / sumAvgTripDay
+      : sumAvgTripWeek > 0 && sumAvgTripDay > 0
+        ? baseWeeks * (sumAvgTripDay / sumAvgTripWeek)
+        : 221;
+
+  return { baseWorkingDays, baseWeeks };
+}
+
 function getActiveTrendSyncContext() {
   const container = document.getElementById('trend-chart-container');
   if (!container || container.classList.contains('hidden') || !window.globalTrendIndex) return null;
@@ -120,6 +160,7 @@ function getActiveTrendSyncContext() {
   const fallbackTxIndex = window.globalFallbackTrendIndex || {};
   const dateInfoCache = new Map();
   const periodSets = { all: new Set(), peak: new Set(), offPeak: new Set(), weeks: new Set() };
+  const dayCounts = { all: 0, peak: 0, offPeak: 0 };
 
   const getDateInfo = (dateStr) => {
     if (!dateInfoCache.has(dateStr)) {
@@ -147,6 +188,8 @@ function getActiveTrendSyncContext() {
       periodSets.all.add(periodKey);
       periodSets[isPeak ? 'peak' : 'offPeak'].add(periodKey);
       periodSets.weeks.add(getTrendTimeKey(dateStr, 'week'));
+      dayCounts.all += 1;
+      dayCounts[isPeak ? 'peak' : 'offPeak'] += 1;
     }
     cursor.setDate(cursor.getDate() + 1);
   }
@@ -176,6 +219,27 @@ function getActiveTrendSyncContext() {
       fallbackShareCounts[p.fallbackMatchKey] = (fallbackShareCounts[p.fallbackMatchKey] || 0) + 1;
     }
   }
+
+  const fullCalendarDays = getFullDatasetCalendarDays();
+  const { baseWorkingDays, baseWeeks } = getDerivedPeriodBase(activeRoutes, fullCalendarDays);
+
+  const getEffectiveDivisor = (bucketKey) => {
+    const rawCount = periodCounts[bucketKey];
+    const bucketDays = dayCounts[bucketKey];
+    if (!rawCount || rawCount <= 0 || bucketDays <= 0) return 0;
+    const bucketRatio = fullCalendarDays > 0 ? bucketDays / fullCalendarDays : 1;
+    if (selectedTimeframe === 'day') {
+      return baseWorkingDays * bucketRatio;
+    }
+    if (selectedTimeframe === 'week' || selectedTimeframe === 'weekday') {
+      return baseWeeks * bucketRatio;
+    }
+    return rawCount;
+  };
+
+  const allDivisor = getEffectiveDivisor('all');
+  const peakDivisor = getEffectiveDivisor('peak');
+  const offPeakDivisor = getEffectiveDivisor('offPeak');
 
   const metricsCache = new Map();
   const getMetrics = (rowMatchKey, fallbackMatchKey = '', tripWeight = 0) => {
@@ -210,9 +274,9 @@ function getActiveTrendSyncContext() {
     }
 
     const result = {
-      trips: periodCounts.all > 0 ? (totalActual * shareFactor) / periodCounts.all : 0,
-      peak: periodCounts.peak > 0 ? (peakActual * shareFactor) / periodCounts.peak : 0,
-      offPeak: periodCounts.offPeak > 0 ? (offPeakActual * shareFactor) / periodCounts.offPeak : 0
+      trips: allDivisor > 0 ? (totalActual * shareFactor) / allDivisor : 0,
+      peak: peakDivisor > 0 ? (peakActual * shareFactor) / peakDivisor : 0,
+      offPeak: offPeakDivisor > 0 ? (offPeakActual * shareFactor) / offPeakDivisor : 0
     };
     metricsCache.set(cacheKey, result);
     return result;
@@ -293,6 +357,7 @@ window.toggleTrendChart = function () {
     }, 300);
   }
 };
+
 async function precomputeTrendData(trendRows) {
   const routeTxIndex = {};
   const fallbackTxIndex = {};
@@ -362,18 +427,16 @@ async function precomputeTrendData(trendRows) {
   window.globalFallbackTrendIndex = fallbackTxIndex;
   return { routeTxIndex, fallbackTxIndex, globalMaxDate: boundsByYear.all.max };
 }
+
 function getTrendActiveRoutesAndFilterState(selectedTimeframe) {
   const allRoutes = window.globalRouteSheetData || [];
   if (selectedTimeframe !== 'year') {
     const filtered = Array.isArray(window.currentFilteredData) ? window.currentFilteredData : allRoutes;
-    // เทียบกับข้อมูลหลังกรองปี (selectedDashYear) เท่านั้น เพื่อไม่ให้การเลือกปีถูกนับเป็นตัวกรองเส้นทาง
-    // ไม่เช่นนั้นธุรกรรมที่ไม่มีเส้นทางตรงกันจะถูกตัดออกจากยอดรวมของกราฟโดยไม่ตั้งใจ
     const yearBaseRoutes = getDashYearFilteredData(allRoutes);
     const isUnfiltered = filtered.length === yearBaseRoutes.length;
     return { activeRoutes: filtered, hasAttributeFilters: !isUnfiltered };
   }
 
-  // โหมด Year: ไม่กรองปี (ใช้ข้อมูลทุกปีใน globalRouteSheetData) แต่ยังคงเคารพตัวกรองอื่นๆ ที่เลือกไว้
   const searchKeyword = (document.querySelector('#filters-content input[type="text"]')?.value || '')
     .trim()
     .toLowerCase();
@@ -487,7 +550,6 @@ window.renderTrendChart = async function (syncTable = true) {
   const prevTimeframe = window._lastTrendTimeframe;
   window._lastTrendTimeframe = selectedTimeframe;
 
-  // เมื่อเปลี่ยน Dropdown เป็น Year ให้ขยายช่วงวันที่ครอบคลุมทุกปีอัตโนมัติเพื่อเห็น Trend หลายปี
   if (selectedTimeframe === 'year' && prevTimeframe !== 'year') {
     const allBounds = (window.trendDateBoundsByYear && window.trendDateBoundsByYear.all) || {};
     if (allBounds.min && allBounds.max) {
@@ -538,19 +600,12 @@ window.renderTrendChart = async function (syncTable = true) {
   const exactRowMap = {};
   const fallbackRowMap = {};
   const routePlans = [];
-  let planTripsWeekSum = 0;
-  let planTripsDaySum = 0;
-  let planOpTripsDaySum = 0;
 
   activeRoutes.forEach((r) => {
     const p = r._parsed;
     if (!p) return;
 
     const weight = Number(p.trips) || 0;
-    const tripsDayVal = Number(p.tripsDay) || 0;
-    planTripsWeekSum += weight;
-    planTripsDaySum += tripsDayVal;
-    planOpTripsDaySum += tripsDayVal * ((Number(p.pctOp) || 0) / 100);
 
     if (!exactRowMap[p.rowMatchKey]) {
       exactRowMap[p.rowMatchKey] = { sumAvailPct: 0, count: 0, sumWeightedAvailPct: 0, sumWeight: 0 };
@@ -613,48 +668,29 @@ window.renderTrendChart = async function (syncTable = true) {
   };
 
   const weekdayCounts = { Sun: 0, Mon: 0, Tue: 0, Wed: 0, Thu: 0, Fri: 0, Sat: 0 };
-  const peakWeekdayCounts = { Sun: 0, Mon: 0, Tue: 0, Wed: 0, Thu: 0, Fri: 0, Sat: 0 };
-  const offPeakWeekdayCounts = { Sun: 0, Mon: 0, Tue: 0, Wed: 0, Thu: 0, Fri: 0, Sat: 0 };
   {
     let curD = parseTrendDateKey(startStr);
     const endD = parseTrendDateKey(endStr);
     while (curD && endD && curD <= endD) {
       const dStr = formatTrendDateKey(curD);
       const { isPeak, weekday } = getDateInfo(dStr);
-      if (isPeak && showOnPeak) {
+      if ((isPeak && showOnPeak) || (!isPeak && showOffPeak)) {
         weekdayCounts[weekday]++;
-        peakWeekdayCounts[weekday]++;
-      } else if (!isPeak && showOffPeak) {
-        weekdayCounts[weekday]++;
-        offPeakWeekdayCounts[weekday]++;
       }
       curD.setDate(curD.getDate() + 1);
     }
   }
 
   const totalIncludedDays = activeWeekdays.reduce((sum, dKey) => sum + (weekdayCounts[dKey] || 0), 0);
-  const peakIncludedDays = activeWeekdays.reduce((sum, dKey) => sum + (peakWeekdayCounts[dKey] || 0), 0);
-  const offPeakIncludedDays = activeWeekdays.reduce((sum, dKey) => sum + (offPeakWeekdayCounts[dKey] || 0), 0);
-  const weeksInSelectedRange =
-    activeWeekdays.length > 0 && totalIncludedDays > 0 ? totalIncludedDays / activeWeekdays.length : 1;
-
-  // คำนวณสัดส่วนน้ำหนักสำหรับสูตร Backhaul Opportunity (tripsDay * pctOp / 100) ตามตัวกรองฤดูกาลที่เลือก
-  const selectedPeakDays = showOnPeak ? peakIncludedDays : 0;
-  const selectedOffPeakDays = showOffPeak ? offPeakIncludedDays : 0;
-  const totalPossiblePeakDays = activeWeekdays.reduce((sum, dKey) => sum + (peakWeekdayCounts[dKey] || 0), 0);
-  const totalPossibleOffPeakDays = activeWeekdays.reduce((sum, dKey) => sum + (offPeakWeekdayCounts[dKey] || 0), 0);
-  const activePeakRatio = totalPossiblePeakDays > 0 ? selectedPeakDays / totalPossiblePeakDays : showOnPeak ? 1 : 0;
-  const activeOffPeakRatio =
-    totalPossibleOffPeakDays > 0 ? selectedOffPeakDays / totalPossibleOffPeakDays : showOffPeak ? 1 : 0;
-  const combinedRatio = (activePeakRatio + activeOffPeakRatio) / ((showOnPeak ? 1 : 0) + (showOffPeak ? 1 : 0) || 1);
-  const planTripsWeekWeightedSum = planTripsWeekSum * combinedRatio;
-  const planTripsDayWeightedSum = planTripsDaySum * combinedRatio;
-  const planOpWeightedDaySum = planOpTripsDaySum * combinedRatio;
+  const fullCalendarDays = getFullDatasetCalendarDays();
+  const { baseWorkingDays, baseWeeks } = getDerivedPeriodBase(activeRoutes, fullCalendarDays);
+  const rangeRatio = fullCalendarDays > 0 ? totalIncludedDays / fullCalendarDays : 1;
+  const effectiveWorkingDays = baseWorkingDays * rangeRatio;
+  const effectiveWeeks = baseWeeks * rangeRatio;
 
   const timeGroupMap = {};
   const activeWeekSet = new Set();
 
-  // วนลูปตรงจาก routeTxIndex (mv_route_daily_compact) เพื่อให้ยอดวิ่งจริงครบ 100% (173,323.94) ไม่ตกหล่น
   Object.keys(routeTxIndex).forEach((key) => {
     const txList = routeTxIndex[key];
     if (!txList) return;
@@ -665,7 +701,6 @@ window.renderTrendChart = async function (syncTable = true) {
     const exactStat = exactRowMap[key];
     const fbStat = !exactStat ? fallbackRowMap[fbKey] : null;
 
-    // หากมีการกรองเฉพาะเส้นทาง/ลูกค้า/คลัง ให้ดึงเฉพาะเส้นทางที่ตรงกับตัวกรอง
     if (hasAttributeFilters && !exactStat && !fbStat) return;
 
     const availRatio = exactStat ? getAvailRatioFromStat(exactStat) : fbStat ? getAvailRatioFromStat(fbStat) : 0;
@@ -689,7 +724,8 @@ window.renderTrendChart = async function (syncTable = true) {
   });
 
   const calendarWeeksCount =
-    trendTableSync?.calendarWeekCount || (activeWeekSet.size > 0 ? activeWeekSet.size : weeksInSelectedRange);
+    trendTableSync?.calendarWeekCount ||
+    (activeWeekSet.size > 0 ? activeWeekSet.size : Math.max(totalIncludedDays / 7, 1));
 
   const planByPeriod = aggregateTrendPlanByPeriod(routePlans, {
     startKey: startStr,
@@ -749,6 +785,7 @@ window.renderTrendChart = async function (syncTable = true) {
   let sumBackhaulPeriod = 0;
 
   const supportsPeakSeries = ['day', 'week'].includes(selectedTimeframe);
+  const weekdayDivisor = effectiveWeeks > 0 ? effectiveWeeks : calendarWeeksCount || 1;
 
   displayKeys.forEach((key, index) => {
     const stat = timeGroupMap[key] || { actual: 0, backhaul: 0 };
@@ -759,22 +796,18 @@ window.renderTrendChart = async function (syncTable = true) {
     let baselineVal = plan.baseline;
 
     if (selectedTimeframe === 'weekday') {
-      actualVal = actualVal / calendarWeeksCount;
-      backhaulVal = backhaulVal / calendarWeeksCount;
+      actualVal = actualVal / weekdayDivisor;
+      backhaulVal = backhaulVal / weekdayDivisor;
       baselineVal = baselineVal / (weekdayCounts[key] || 1);
     }
-
-    actualVal = Number(actualVal.toFixed(2));
-    backhaulVal = Number(backhaulVal.toFixed(2));
-    baselineVal = Number(baselineVal.toFixed(2));
 
     sumActualPeriod += actualVal;
     sumBackhaulPeriod += backhaulVal;
 
-    dataTotal.push(actualVal);
-    dataBackhaul.push(backhaulVal);
+    dataTotal.push(Number(actualVal.toFixed(2)));
+    dataBackhaul.push(Number(backhaulVal.toFixed(2)));
 
-    dataBaseline.push(planByPeriod[key] ? baselineVal : null);
+    dataBaseline.push(planByPeriod[key] ? Number(baselineVal.toFixed(2)) : null);
     if (supportsPeakSeries) {
       dataOnPeak.push(seasonalActualSeries.onPeak[index] ?? null);
       dataOffPeak.push(seasonalActualSeries.offPeak[index] ?? null);
@@ -826,18 +859,19 @@ window.renderTrendChart = async function (syncTable = true) {
   let backhaulOpportunity = sumBackhaulPeriod;
 
   if (selectedTimeframe === 'week') {
-    volumeAchievement = totalIncludedDays > 0 ? planTripsWeekWeightedSum : 0;
-    backhaulOpportunity = sumBackhaulPeriod / calendarWeeksCount;
+    const weekDivisor = effectiveWeeks > 0 ? effectiveWeeks : calendarWeeksCount || 1;
+    volumeAchievement = sumActualPeriod / weekDivisor;
+    backhaulOpportunity = sumBackhaulPeriod / weekDivisor;
   } else if (selectedTimeframe === 'day') {
-    volumeAchievement = totalIncludedDays > 0 ? planTripsDayWeightedSum : 0;
-    backhaulOpportunity = totalIncludedDays > 0 ? planOpWeightedDaySum : 0;
+    const dayDivisor = effectiveWorkingDays > 0 ? effectiveWorkingDays : totalIncludedDays || 1;
+    volumeAchievement = sumActualPeriod / dayDivisor;
+    backhaulOpportunity = sumBackhaulPeriod / dayDivisor;
   } else if (selectedTimeframe === 'month') {
     const monthDivisor = trendTableSync?.periodCounts.all || activeMonthKeys.length || 1;
     volumeAchievement = sumActualPeriod / monthDivisor;
     backhaulOpportunity = sumBackhaulPeriod / monthDivisor;
   }
 
-  // เส้น Baseline: โหมด Year ใช้ยอด Total Trips ทั้งหมดหารด้วยจำนวนปี (trips/yr) ส่วนโหมดอื่นอิงตาม Volume Achievement
   const yearCount = displayKeys.length || 1;
   const rawBaselineVal =
     selectedTimeframe === 'weekday'
@@ -980,13 +1014,13 @@ window.renderTrendChart = async function (syncTable = true) {
     window.routeTrendChart = new window.ApexCharts(chartEl, options);
     window.routeTrendChart.render();
   }
+
   if (syncTable) {
     renderTable(window.currentFilteredData);
   }
   setTableVolumeSummary(volumeAchievement, backhaulOpportunity, volumeUnit);
 };
 
-// 💡 สร้างสะพานเชื่อมให้ HTML ปุ่ม Zoom เข้าถึง Object แผนที่ของ Leaflet ได้
 Object.defineProperty(window, 'dashMap', { get: () => dashMap });
 Object.defineProperty(window, 'execMap', { get: () => execMap });
 Object.defineProperty(window, 'simMap', { get: () => simMap });
@@ -1074,6 +1108,7 @@ function getAvailColorScale(availPct) {
   if (val <= 70) return { text: 'text-amber-600 dark:text-amber-400 font-bold', hex: '#f59e0b' };
   return { text: 'text-emerald-600 dark:text-emerald-400 font-black', hex: '#10b981' };
 }
+
 function precomputeRouteData(routes) {
   if (!Array.isArray(routes) || routes.length === 0) return [];
   return routes.map((row) => {
@@ -1084,7 +1119,6 @@ function precomputeRouteData(routes) {
     let shipTo = String(row.ship_to_desc || row['Description(Ship-To (Outbound))'] || '').trim();
     if (!shipTo || shipTo === '-') shipTo = destProv;
 
-    // 1. กำหนด dataYear ก่อนนำไปใช้คำนวณสเกลตัวเลข
     let dataYear =
       row.data_year !== undefined && row.data_year !== null && row.data_year !== '' ? Number(row.data_year) : null;
 
@@ -1106,7 +1140,6 @@ function precomputeRouteData(routes) {
         ? parseNum(rawTripsDay, 0)
         : trips / workingDays;
 
-    // 2. คำนวณ Peak / Off-Peak และปรับสเกลปี 2026 จากยอดรวมสะสมให้เป็นหน่วย trips/wk
     const rawPeak = row.avg_peak ?? row['Avg Peak'];
     const rawOffPeak = row.avg_off_peak ?? row['Avg Off Peak'];
     let peakTrips = rawPeak !== undefined && rawPeak !== null && rawPeak !== '' ? parseNum(rawPeak, 0) : trips;
@@ -1120,7 +1153,7 @@ function precomputeRouteData(routes) {
       } else if (peakTrips > trips * 2 || offPeakTrips > trips * 2) {
         const sumRaw = peakTrips + offPeakTrips;
         const impliedWeeks = sumRaw > 0 ? sumRaw / trips : 39;
-        const peakWeeks2026 = 7; // ช่วง On-Peak ปี 2026 (WK10–WK16 = 7 สัปดาห์)
+        const peakWeeks2026 = 7;
         const offPeakWeeks2026 = Math.max(impliedWeeks - peakWeeks2026, 1);
         peakTrips = peakTrips / peakWeeks2026;
         offPeakTrips = offPeakTrips / offPeakWeeks2026;
@@ -1147,7 +1180,6 @@ function precomputeRouteData(routes) {
     const cleanShipTo = cleanAllSpaces(shipTo) || '-';
     const cleanCarrier = cleanAllSpaces(row.fwd_agent_desc || row['Description(FwdAgent)'] || '-') || '-';
 
-    // คีย์ 8 ฟิลด์ตรงกับ mv_route_daily_compact (ไม่มี customer_type)
     const distinctKey = [cleanOrigin, cleanCustomer, cleanProduct, cleanProv, cleanZone, cleanTruck, cleanShipTo].join(
       '__'
     );
@@ -1392,7 +1424,7 @@ function renderSidebarMenu() {
     .join('');
   if (typeof window.lucide !== 'undefined') window.lucide.createIcons({ root: container });
 }
-// ค่าเริ่มต้นของหน้า Executive Dashboard เป็นปีปัจจุบันเสมอ (เช่น '2026')
+
 window.selectedExecYear = String(new Date().getFullYear());
 
 function getExecYearFilteredData(routes = window.globalRouteSheetData || []) {
@@ -1420,7 +1452,6 @@ function renderExecYearButtons(routes = []) {
     if (y && !Number.isNaN(y)) dbYears.add(Number(y));
   });
 
-  // 💡 ถ้าขึ้นปีใหม่แล้ว (เช่น 2027) แต่ใน DB ยังไม่มีข้อมูลปี 2027 ให้ใช้ปีล่าสุดที่มีข้อมูลแทนชั่วคราว
   if (dbYears.size > 0 && window.selectedExecYear !== 'all' && !dbYears.has(Number(window.selectedExecYear))) {
     window.selectedExecYear = String(Math.max(...dbYears));
   }
@@ -1459,8 +1490,9 @@ window.selectExecYear = async function (yearVal) {
 
   await updateExecutiveDashboard(window.globalRouteSheetData || []);
 };
+
 // ==============================================================================
-// 6. EXECUTIVE DASHBOARD LOGIC (RESTORED)
+// 6. EXECUTIVE DASHBOARD LOGIC
 // ==============================================================================
 async function updateExecutiveDashboard(routes = []) {
   renderExecYearButtons(routes);
@@ -1519,7 +1551,8 @@ function calculateExecAnalytics(routeData) {
         ? parseNum(rawTripsDay, 0)
         : trips / getOriginWorkingDays(origin);
 
-    const availPct = p ? p.availPct : Math.max(0, 100 - parseNum(row.pct_total, 0));
+    const totalPct = p ? p.totalPct : parseNum(row.pct_total ?? row['รวม% รับงานต่อทั้งหมด(ห้ามเกิน100%)'], 0);
+    const availPct = p ? p.availPct : Math.max(0, 100 - totalPct);
     const rowActualAvailTrips = p ? p.availTrips : trips * (availPct / 100);
     const rowActualAvailTripsDay = p ? p.availTripsDay : tripsDay * (availPct / 100);
 
@@ -1539,18 +1572,20 @@ function calculateExecAnalytics(routeData) {
     const distinctKey = p ? p.distinctKey : getDistinctKey(row);
     if (!result.distinctRouteMap[distinctKey]) {
       result.distinctRouteMap[distinctKey] = {
-        hasAvailable: false,
+        sumPct: 0,
+        count: 0,
         totalTrips: 0,
         totalTripsDay: 0,
         availTrips: 0,
         availTripsDay: 0
       };
     }
+    result.distinctRouteMap[distinctKey].sumPct += totalPct;
+    result.distinctRouteMap[distinctKey].count += 1;
     result.distinctRouteMap[distinctKey].totalTrips += trips;
     result.distinctRouteMap[distinctKey].totalTripsDay += tripsDay;
     result.distinctRouteMap[distinctKey].availTrips += rowActualAvailTrips;
     result.distinctRouteMap[distinctKey].availTripsDay += rowActualAvailTripsDay;
-    if (availPct > 0) result.distinctRouteMap[distinctKey].hasAvailable = true;
 
     if (zone && zone !== '-') {
       if (!result.zoneSummaryMap[zone])
@@ -1646,21 +1681,20 @@ function renderExecTopKPIs(data) {
     });
   const fmtInt = (val) => Math.round(Number(val) || 0).toLocaleString('en-US');
 
+  const isDistinctRouteAvailable = (r) => {
+    const avgAvailPct = r.count > 0 ? Math.max(0, Math.round(100 - r.sumPct / r.count)) : 0;
+    return avgAvailPct > 0;
+  };
+
   const distinctTotalCount = Object.keys(data.distinctRouteMap).length;
-  const distinctAvailableCount = Object.values(data.distinctRouteMap).filter((r) => r.hasAvailable).length;
+  const distinctAvailableCount = Object.values(data.distinctRouteMap).filter(isDistinctRouteAvailable).length;
   const distinctAvailPct = distinctTotalCount > 0 ? fmt2((distinctAvailableCount / distinctTotalCount) * 100) : '0.00';
 
   const distinctTotalTripsWk = Object.values(data.distinctRouteMap).reduce((sum, r) => sum + r.totalTrips, 0);
   const distinctTotalTripsDay = Object.values(data.distinctRouteMap).reduce((sum, r) => sum + r.totalTripsDay, 0);
 
-  const distinctAvailTripsWk = Object.values(data.distinctRouteMap).reduce(
-    (sum, r) => sum + (r.hasAvailable ? r.availTrips : 0),
-    0
-  );
-  const distinctAvailTripsDay = Object.values(data.distinctRouteMap).reduce(
-    (sum, r) => sum + (r.hasAvailable ? r.availTripsDay : 0),
-    0
-  );
+  const distinctAvailTripsWk = Object.values(data.distinctRouteMap).reduce((sum, r) => sum + r.availTrips, 0);
+  const distinctAvailTripsDay = Object.values(data.distinctRouteMap).reduce((sum, r) => sum + r.availTripsDay, 0);
 
   const carrierUnavailPct =
     data.carrierTotalCount > 0 ? fmt2((data.carrierUnavailableCount / data.carrierTotalCount) * 100) : '0.00';
@@ -2197,7 +2231,7 @@ function populateExecProvinceMultiSelect(routeData) {
   updateFilterLabel('exec-province', 'All Provinces');
   if (typeof window.lucide !== 'undefined') window.lucide.createIcons({ root: container });
 }
-// ค่าเริ่มต้นของหน้า Route Dashboard เป็นปีปัจจุบันเสมอ (เช่น '2026')
+
 window.selectedDashYear = String(new Date().getFullYear());
 
 function getDashYearFilteredData(routes = window.globalRouteSheetData || []) {
@@ -2225,7 +2259,6 @@ function renderDashYearButtons(routes = []) {
     if (y && !Number.isNaN(y)) dbYears.add(Number(y));
   });
 
-  // หากขึ้นปีใหม่แล้วแต่ในฐานข้อมูลยังไม่มีข้อมูลปีใหม่ ให้แสดงปีล่าสุดที่มีข้อมูลแทนชั่วคราว
   if (dbYears.size > 0 && window.selectedDashYear !== 'all' && !dbYears.has(Number(window.selectedDashYear))) {
     window.selectedDashYear = String(Math.max(...dbYears));
   }
@@ -2342,6 +2375,7 @@ function populateDashboardFilter(filterId) {
   updateFilterLabel(filterId, defaultLabel);
   if (typeof window.lucide !== 'undefined') window.lucide.createIcons({ root: container });
 }
+
 function filterByMinOriginProvinceOpTripsDay(rows, minTrips) {
   if (!minTrips || minTrips <= 0) return rows;
 
@@ -2438,19 +2472,15 @@ async function applyDynamicFilters() {
 }
 
 function resetMapFilters() {
-  // 1. รีเซ็ตปีกลับเป็นปีปัจจุบัน และอัปเดตแถบปุ่มปี
   window.selectedDashYear = String(new Date().getFullYear());
   renderDashYearButtons(window.globalRouteSheetData || []);
 
-  // 2. ล้างช่องค้นหาข้อความ
   const searchInput = document.querySelector('#filters-content input[type="text"]');
   if (searchInput) searchInput.value = '';
 
-  // 3. อัปเดตรายการตัวเลือกใน Dropdown ทั้งหมดให้ตรงกับข้อมูลของปีปัจจุบัน
   const currentYearData = getDashYearFilteredData(window.globalRouteSheetData || []);
   populateDashboardFilters(currentYearData);
 
-  // 4. รีเซ็ตสถานะ Checkbox และป้ายกำกับเริ่มต้น (กรณีที่ยังไม่มีข้อมูลโหลดเข้ามา)
   const filterIds = [
     'filter-carrier',
     'filter-truck-type',
@@ -2472,7 +2502,6 @@ function resetMapFilters() {
     updateFilterLabel(id, defaultLabel);
   });
 
-  // 5. ล้างค่าตัวกรองตัวเลขและรีเซ็ตโหมด Heatmap / Display Mode
   const minInput = document.getElementById('filter-backhaul-min');
   const maxInput = document.getElementById('filter-backhaul-max');
   const minTripsInput = document.getElementById('filter-min-avail-trips');
@@ -2500,19 +2529,15 @@ function resetMapFilters() {
 
 function groupRouteData(filteredData = [], trendSync = null) {
   const groupedRoutes = {};
+
   filteredData.forEach((row) => {
     const p = row._parsed;
     if (!p) return;
     const routeKey = p.distinctKey;
 
     const synced = trendSync ? trendSync.getMetrics(p.rowMatchKey, p.fallbackMatchKey, p.trips) : null;
-    const isDayTrend = trendSync?.selectedTimeframe === 'day';
-    const rowTrips = isDayTrend ? p.tripsDay : synced ? synced.trips : p.trips;
-    const rowAvailTrips = isDayTrend
-      ? (Number(p.tripsDay) || 0) * ((Number(p.pctOp) || 0) / 100)
-      : synced
-        ? rowTrips * (p.availPct / 100)
-        : p.availTrips;
+    const rowTrips = synced ? synced.trips : p.trips;
+    const rowAvailTrips = synced ? rowTrips * (p.availPct / 100) : p.availTrips;
     const rowOffPeak = synced ? synced.offPeak : p.offPeakTrips;
     const rowPeak = synced ? synced.peak : p.peakTrips;
 
@@ -2596,6 +2621,7 @@ function renderTable(filteredData = []) {
   window.currentTableUnitLabel = unitLabel;
   window.currentTableUnit = trendSync?.unit || 'trips/wk';
   window.currentTableValueHeader = trendSync?.header || 'Avg Trip/Week';
+
   let tableData = filteredData;
   if (trendSync?.selectedTimeframe === 'year') {
     tableData = getTrendActiveRoutesAndFilterState('year').activeRoutes;
@@ -2679,8 +2705,8 @@ function renderTablePage() {
   if (currentPage > totalPages) currentPage = 1;
   const startIndex = (currentPage - 1) * PAGE_SIZE;
   const paginatedKeys = routeKeys.slice(startIndex, startIndex + PAGE_SIZE);
-  const rowUnitLabel = escapeHtml(window.currentTableUnitLabel || 'Trip/WK'); // ⬅️ เพิ่มบรรทัดนี้
-  const rowAvailUnit = escapeHtml(window.currentTableUnit || 'trips/wk'); // ⬅️ เพิ่มบรรทัดนี้
+  const rowUnitLabel = escapeHtml(window.currentTableUnitLabel || 'Trip/WK');
+  const rowAvailUnit = escapeHtml(window.currentTableUnit || 'trips/wk');
 
   let html = '';
   paginatedKeys.forEach((key) => {
@@ -2973,7 +2999,6 @@ function exportFilteredDataToCSV() {
     return;
   }
 
-  // 1. กำหนดหัวคอลัมน์
   const headers = [
     'Route ID',
     'Origin DC',
@@ -3002,7 +3027,6 @@ function exportFilteredDataToCSV() {
   dataToExport.forEach((row) => {
     const p = row._parsed || {};
 
-    // 💡 ดึงค่าดั้งเดิมจาก Database แบบ 100% (ไม่แก้ไขฟอร์แมต ตัวพิมพ์เล็ก/ใหญ่ คงเดิม)
     const getRaw = (keys) => {
       for (let key of keys) {
         if (row[key] !== undefined && row[key] !== null) return row[key];
@@ -3010,31 +3034,24 @@ function exportFilteredDataToCSV() {
       return '';
     };
 
-    // 2. แมปข้อมูลใส่แต่ละคอลัมน์ (ใช้ getRaw ดึงข้อมูลดิบแทน p.clean)
     const values = [
-      row.id || '', // Route ID
-      getRaw(['origin', 'ต้นทาง']), // Origin DC (ฟอร์แมตเดิม)
-      getRaw(['province', 'จังหวัด']), // Destination Province (ฟอร์แมตเดิม)
-      getRaw(['zone', 'Zone']), // Zone (ฟอร์แมตเดิม)
-      getRaw(['customer_name', 'ลูกค้า']), // Customer Name (ฟอร์แมตเดิม)
-      getRaw(['customer_type', 'ประเภทลูกค้า']), // Customer Type (ฟอร์แมตเดิม)
-      getRaw(['ship_to_desc', 'Description(Ship-To (Outbound))']), // Ship-To Description (ฟอร์แมตเดิม)
-      getRaw(['product_category', 'ประเภทสินค้า']), // Product Category (ฟอร์แมตเดิม)
-      getRaw(['truck_type', 'ประเภทรถ']), // Truck Type (ฟอร์แมตเดิม)
-      getRaw(['fwd_agent_desc', 'Description(FwdAgent)', 'ผู้รับเหมา']), // Carrier Name (ฟอร์แมตเดิม)
-
-      // ข้อมูลตัวเลข
+      row.id || '',
+      getRaw(['origin', 'ต้นทาง']),
+      getRaw(['province', 'จังหวัด']),
+      getRaw(['zone', 'Zone']),
+      getRaw(['customer_name', 'ลูกค้า']),
+      getRaw(['customer_type', 'ประเภทลูกค้า']),
+      getRaw(['ship_to_desc', 'Description(Ship-To (Outbound))']),
+      getRaw(['product_category', 'ประเภทสินค้า']),
+      getRaw(['truck_type', 'ประเภทรถ']),
+      getRaw(['fwd_agent_desc', 'Description(FwdAgent)', 'ผู้รับเหมา']),
       p.trips !== undefined ? p.trips : parseNum(getRaw(['avg_trip_week', 'AVG Trip/Week']), 0),
       parseNum(getRaw(['avg_off_peak', 'Avg Off Peak']), 0),
       parseNum(getRaw(['avg_peak', 'Avg Peak']), 0),
       parseNum(getRaw(['pct_boonrawd', '%รับงานต่อสำหรับงานบุญรอด']), 0),
       parseNum(getRaw(['pct_own', '%รับงานต่องานของผู้รับเหมาเอง']), 0),
       parseNum(getRaw(['pct_brf_outside', '%รับงานต่อ สำหรับงานนอกของ BRF']), 0),
-
-      // ข้อความ
       getRaw(['brf_outside_route', 'ระบุเส้นทางรับงานต่อ สำหรับงานนอกของ BRF (Origin-Destination)']),
-
-      // ข้อมูลการคำนวณที่ผ่านการ parse มาแล้ว
       p.totalPct !== undefined ? p.totalPct : parseNum(getRaw(['pct_total', 'รวม% รับงานต่อทั้งหมด(ห้ามเกิน100%)']), 0),
       p.availPct !== undefined ? p.availPct : 0,
       p.availTrips !== undefined ? p.availTrips : 0
@@ -3043,7 +3060,6 @@ function exportFilteredDataToCSV() {
     csvContent += values.join(',') + '\n';
   });
 
-  // 3. สร้างไฟล์และดาวน์โหลด
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([csvContent], { type: 'text/csv;charset=utf-8;' }));
   link.download = `Export_Route_Data_${new Date().toISOString().slice(0, 10)}.csv`;
@@ -3163,7 +3179,6 @@ function backToSimInput() {
 // 9. EVENT LISTENERS SETUP
 // ==============================================================================
 function setupEventListeners() {
-  // 1. Sidebar Toggle
   document.getElementById('toggle-sidebar')?.addEventListener('click', () => {
     window.state.isSidebarOpen = !window.state.isSidebarOpen;
     const sb = document.getElementById('sidebar');
@@ -3184,7 +3199,6 @@ function setupEventListeners() {
     }, 310);
   });
 
-  // 2. Table Toggle (สลับลูกศรขึ้น/ลง ของตาราง)
   document.getElementById('toggle-table')?.addEventListener('click', () => {
     window.state.isTableExpanded = !window.state.isTableExpanded;
     const tc = document.getElementById('table-container');
@@ -3200,7 +3214,6 @@ function setupEventListeners() {
     if (dashMap) setTimeout(() => dashMap.invalidateSize(), 300);
   });
 
-  // 3. Filters Toggles - Main (สลับลูกศรขึ้น/ลง ของแผงค้นหาหลัก)
   document.getElementById('toggle-filters-main')?.addEventListener('click', () => {
     const content = document.getElementById('filters-content');
     const chevron = document.getElementById('filters-main-chevron');
@@ -3213,7 +3226,6 @@ function setupEventListeners() {
     }
   });
 
-  // 4. Filters Toggles - Accordions (สลับลูกศรขึ้น/ลง ของหมวดย่อย)
   document.querySelectorAll('.filter-accordion-toggle').forEach((btn) => {
     btn.addEventListener('click', () => {
       const targetEl = document.getElementById(btn.getAttribute('data-target'));
@@ -3228,7 +3240,6 @@ function setupEventListeners() {
     });
   });
 
-  // 5. ปิด Custom Dropdown เมื่อคลิกที่อื่น (ใช้ CSS rotate แทนการสแกน lucide ทั้งหน้า)
   document.addEventListener('click', (event) => {
     if (!event.target.closest('.custom-select-container')) {
       document.querySelectorAll('.custom-select-dropdown').forEach((el) => el.classList.add('hidden'));
@@ -3240,7 +3251,6 @@ function setupEventListeners() {
     }
   });
 
-  // 6. Inputs Debouncing
   const searchInput = document.querySelector('#filters-content input[type="text"]');
   if (searchInput)
     searchInput.addEventListener('input', () => {
@@ -3255,7 +3265,6 @@ function setupEventListeners() {
     });
   });
 
-  // 7. Display Mode
   document.querySelectorAll('#display-mode-segmented .mode-btn').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       const selectedBtn = e.currentTarget;
@@ -3273,7 +3282,6 @@ function setupEventListeners() {
     });
   });
 
-  // 8. ปุ่มสลับภาษา TH/EN (ค่าเริ่มต้นเป็น EN)
   document.getElementById('toggle-lang')?.addEventListener('click', (e) => {
     e.preventDefault();
     const currentLang = localStorage.getItem('app_lang') || window.state.lang || 'en';
@@ -3290,7 +3298,6 @@ function setupEventListeners() {
 document.addEventListener('DOMContentLoaded', () => {
   if (typeof window.lucide !== 'undefined') window.lucide.createIcons();
 
-  // ตั้งค่าภาษาเริ่มต้นเป็น EN (หรือตามค่าล่าสุดที่บันทึกไว้)
   const initialLang = localStorage.getItem('app_lang') || 'en';
   localStorage.setItem('app_lang', initialLang);
   window.state.lang = initialLang;
