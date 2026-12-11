@@ -28,6 +28,7 @@ import {
   getTrendIsoWeekNumber,
   getTrendWeekday,
   getTrendTimeKey,
+  getTrendRouteShare,
   isTrendOnPeakMonth,
   isTrendOnPeakWeek,
   parseTrendDateKey,
@@ -102,130 +103,136 @@ window.routeTrendChart = null;
 
 function getActiveTrendSyncContext() {
   const container = document.getElementById('trend-chart-container');
-  if (!container || container.classList.contains('hidden') || !window.globalTrendIndex) {
-    return null;
-  }
+  if (!container || container.classList.contains('hidden') || !window.globalTrendIndex) return null;
 
   const startStr = document.getElementById('trend-start-date')?.value;
   const endStr = document.getElementById('trend-end-date')?.value;
   if (!startStr || !endStr || startStr > endStr) return null;
 
   let selectedTimeframe = document.getElementById('trend-grouping')?.value || 'week';
-  if (!['weekday', 'day', 'week', 'month', 'year'].includes(selectedTimeframe)) {
-    selectedTimeframe = 'week';
-  }
+  if (!['weekday', 'day', 'week', 'month', 'year'].includes(selectedTimeframe)) selectedTimeframe = 'week';
 
   const rawWeekdays = Array.from(document.querySelectorAll('.trend-day-filter:checked'), (input) => input.value);
   const activeWeekdays = rawWeekdays.length > 0 ? rawWeekdays : ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const showOnPeak = document.getElementById('trend-on-peak')?.checked ?? true;
   const showOffPeak = document.getElementById('trend-off-peak')?.checked ?? true;
+  const routeTxIndex = window.globalTrendIndex;
+  const fallbackTxIndex = window.globalFallbackTrendIndex || {};
+  const dateInfoCache = new Map();
+  const periodSets = { all: new Set(), peak: new Set(), offPeak: new Set(), weeks: new Set() };
 
-  const checkIsPeak = (dateStr) => {
-    if (selectedTimeframe === 'month') return isTrendOnPeakMonth(dateStr);
-    if (typeof window.isTrendOnPeakWeek === 'function') return window.isTrendOnPeakWeek(dateStr);
-    return isTrendOnPeakWeek(dateStr);
-  };
-  const dateLookup = new Map();
   const getDateInfo = (dateStr) => {
-    if (!dateLookup.has(dateStr)) {
-      dateLookup.set(dateStr, {
+    if (!dateInfoCache.has(dateStr)) {
+      const isPeak =
+        selectedTimeframe === 'month'
+          ? isTrendOnPeakMonth(dateStr)
+          : typeof window.isTrendOnPeakWeek === 'function'
+            ? window.isTrendOnPeakWeek(dateStr)
+            : isTrendOnPeakWeek(dateStr);
+      dateInfoCache.set(dateStr, {
         weekday: getTrendWeekday(dateStr),
-        isPeak: checkIsPeak(dateStr)
+        isPeak,
+        periodKey: getTrendTimeKey(dateStr, selectedTimeframe === 'weekday' ? 'week' : selectedTimeframe)
       });
     }
-    return dateLookup.get(dateStr);
+    return dateInfoCache.get(dateStr);
   };
 
-  let totalIncludedDays = 0;
-  let peakIncludedDays = 0;
-  let offPeakIncludedDays = 0;
-
-  const curD = parseTrendDateKey(startStr);
-  const endD = parseTrendDateKey(endStr);
-  while (curD && endD && curD <= endD) {
-    const dStr = formatTrendDateKey(curD);
-    const { weekday: dayName, isPeak } = getDateInfo(dStr);
-    if (activeWeekdays.includes(dayName)) {
-      if ((isPeak && showOnPeak) || (!isPeak && showOffPeak)) {
-        totalIncludedDays += 1;
-        if (isPeak) peakIncludedDays += 1;
-        else offPeakIncludedDays += 1;
-      }
+  let cursor = parseTrendDateKey(startStr);
+  const endDate = parseTrendDateKey(endStr);
+  while (cursor && endDate && cursor <= endDate) {
+    const dateStr = formatTrendDateKey(cursor);
+    const { weekday, isPeak, periodKey } = getDateInfo(dateStr);
+    if (activeWeekdays.includes(weekday) && ((isPeak && showOnPeak) || (!isPeak && showOffPeak))) {
+      periodSets.all.add(periodKey);
+      periodSets[isPeak ? 'peak' : 'offPeak'].add(periodKey);
+      periodSets.weeks.add(getTrendTimeKey(dateStr, 'week'));
     }
-    curD.setDate(curD.getDate() + 1);
+    cursor.setDate(cursor.getDate() + 1);
   }
 
-  const activeDayCount = activeWeekdays.length || 7;
-  const weeksInRange = totalIncludedDays > 0 ? totalIncludedDays / activeDayCount : 0;
-  const peakWeeksInRange = peakIncludedDays > 0 ? peakIncludedDays / activeDayCount : 0;
-  const offPeakWeeksInRange = offPeakIncludedDays > 0 ? offPeakIncludedDays / activeDayCount : 0;
+  const getPeriodCount = (periodSet) => {
+    if (selectedTimeframe === 'year') return periodSet.size > 0 ? 1 : 0;
+    return periodSet.size;
+  };
+  const periodCounts = {
+    all: getPeriodCount(periodSets.all),
+    peak: getPeriodCount(periodSets.peak),
+    offPeak: getPeriodCount(periodSets.offPeak)
+  };
 
-  const metricsCache = new Map();
-  const routeTxIndex = window.globalTrendIndex || {};
-  const fallbackTxIndex = window.globalFallbackTrendIndex || {};
-
-  // นับจำนวนเส้นทางที่ต้องใช้คีย์สำรอง 6 ฟิลด์ร่วมกัน เพื่อหารเฉลี่ยไม่ให้ยอดในตารางนับซ้ำ
   const fallbackShareCounts = {};
-  const activeRoutes = Array.isArray(window.currentFilteredData) ? window.currentFilteredData : [];
-  for (let i = 0; i < activeRoutes.length; i++) {
-    const p = activeRoutes[i]?._parsed;
-    if (!p || !p.fallbackMatchKey) continue;
-    const hasExactInRange = (routeTxIndex[p.rowMatchKey] || []).some((tx) => tx.d >= startStr && tx.d <= endStr);
-    if (!hasExactInRange) {
+  const { activeRoutes } = getTrendActiveRoutesAndFilterState(selectedTimeframe);
+  const exactRowShares = {};
+  for (const row of activeRoutes) {
+    const p = row?._parsed;
+    if (!p) continue;
+    const rowShare = (exactRowShares[p.rowMatchKey] ||= { count: 0, totalWeight: 0 });
+    rowShare.count += 1;
+    rowShare.totalWeight += Number(p.trips) || 0;
+    if (!p.fallbackMatchKey) continue;
+    const exactInRange = (routeTxIndex[p.rowMatchKey] || []).some((tx) => tx.d >= startStr && tx.d <= endStr);
+    if (!exactInRange) {
       fallbackShareCounts[p.fallbackMatchKey] = (fallbackShareCounts[p.fallbackMatchKey] || 0) + 1;
     }
   }
 
-  const getMetrics = (rowMatchKey, fallbackMatchKey = '') => {
-    const cacheKey = `${rowMatchKey}||${fallbackMatchKey}`;
+  const metricsCache = new Map();
+  const getMetrics = (rowMatchKey, fallbackMatchKey = '', tripWeight = 0) => {
+    const cacheKey = `${rowMatchKey}||${fallbackMatchKey}||${tripWeight}`;
     if (metricsCache.has(cacheKey)) return metricsCache.get(cacheKey);
 
-    let txList = (routeTxIndex[rowMatchKey] || []).filter((tx) => tx.d >= startStr && tx.d <= endStr);
-    let shareDivisor = 1;
-
-    if (txList.length === 0 && fallbackMatchKey && fallbackTxIndex[fallbackMatchKey]) {
-      txList = fallbackTxIndex[fallbackMatchKey].filter((tx) => {
+    let transactions = (routeTxIndex[rowMatchKey] || []).filter((tx) => tx.d >= startStr && tx.d <= endStr);
+    let shareFactor = 1;
+    const exactRowShare = exactRowShares[rowMatchKey];
+    if (transactions.length > 0 && exactRowShare?.count > 1) {
+      shareFactor = getTrendRouteShare(tripWeight, exactRowShare.totalWeight, exactRowShare.count);
+    }
+    if (transactions.length === 0 && fallbackMatchKey && fallbackTxIndex[fallbackMatchKey]) {
+      transactions = fallbackTxIndex[fallbackMatchKey].filter((tx) => {
         if (tx.d < startStr || tx.d > endStr) return false;
-        const primaryHasExactInRange = (routeTxIndex[tx.primaryKey] || []).some(
-          (ptx) => ptx.d >= startStr && ptx.d <= endStr
+        return !(routeTxIndex[tx.primaryKey] || []).some(
+          (primaryTx) => primaryTx.d >= startStr && primaryTx.d <= endStr
         );
-        return !primaryHasExactInRange;
       });
-      shareDivisor = fallbackShareCounts[fallbackMatchKey] || 1;
+      shareFactor = 1 / (fallbackShareCounts[fallbackMatchKey] || 1);
     }
 
     let totalActual = 0;
     let peakActual = 0;
     let offPeakActual = 0;
-
-    for (let i = 0; i < txList.length; i++) {
-      const tx = txList[i];
-      const { weekday: dayName, isPeak } = getDateInfo(tx.d);
-      if (isPeak && !showOnPeak) continue;
-      if (!isPeak && !showOffPeak) continue;
-
-      if (!activeWeekdays.includes(dayName)) continue;
-
+    for (const tx of transactions) {
+      const { weekday, isPeak } = getDateInfo(tx.d);
+      if (!activeWeekdays.includes(weekday) || (isPeak && !showOnPeak) || (!isPeak && !showOffPeak)) continue;
       totalActual += tx.v;
       if (isPeak) peakActual += tx.v;
       else offPeakActual += tx.v;
     }
 
     const result = {
-      trips: weeksInRange > 0 ? totalActual / shareDivisor / weeksInRange : 0,
-      peak: peakWeeksInRange > 0 ? peakActual / shareDivisor / peakWeeksInRange : 0,
-      offPeak: offPeakWeeksInRange > 0 ? offPeakActual / shareDivisor / offPeakWeeksInRange : 0
+      trips: periodCounts.all > 0 ? (totalActual * shareFactor) / periodCounts.all : 0,
+      peak: periodCounts.peak > 0 ? (peakActual * shareFactor) / periodCounts.peak : 0,
+      offPeak: periodCounts.offPeak > 0 ? (offPeakActual * shareFactor) / periodCounts.offPeak : 0
     };
-
     metricsCache.set(cacheKey, result);
     return result;
+  };
+
+  const unitByTimeframe = {
+    day: { unit: 'trips/day', label: 'Trip/Day', header: 'Avg Trip/Day' },
+    week: { unit: 'trips/wk', label: 'Trip/Week', header: 'Avg Trip/Week' },
+    month: { unit: 'trips/mo', label: 'Trip/Month', header: 'Avg Trip/Month' },
+    year: { unit: 'trips', label: 'Trips (total)', header: 'Total Trips' },
+    weekday: { unit: 'trips/wk (avg)', label: 'Trip/Week (avg)', header: 'Avg Trip/Weekday' }
   };
 
   return {
     startStr,
     endStr,
     selectedTimeframe,
-    weeksInRange,
+    periodCounts,
+    calendarWeekCount: periodSets.weeks.size,
+    ...unitByTimeframe[selectedTimeframe],
     getMetrics
   };
 }
@@ -517,6 +524,7 @@ window.renderTrendChart = async function (syncTable = true) {
   }
 
   if (!startStr || !endStr || startStr > endStr) return;
+  const trendTableSync = getActiveTrendSyncContext();
 
   const rawWeekdays = Array.from(document.querySelectorAll('.trend-day-filter:checked'), (input) => input.value);
   const activeWeekdays = rawWeekdays.length > 0 ? rawWeekdays : ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -530,23 +538,19 @@ window.renderTrendChart = async function (syncTable = true) {
   const exactRowMap = {};
   const fallbackRowMap = {};
   const routePlans = [];
-  let planOpWeightedDaySum = 0;
-  let planOpPeakWeightedDaySum = 0;
-  let planOpOffPeakWeightedDaySum = 0;
+  let planTripsWeekSum = 0;
+  let planTripsDaySum = 0;
+  let planOpTripsDaySum = 0;
 
   activeRoutes.forEach((r) => {
     const p = r._parsed;
     if (!p) return;
 
     const weight = Number(p.trips) || 0;
-    const tripsDay = Number(p.tripsDay) || 0;
-    const pctOp = Number(p.pctOp) || 0;
-    const planOpDay = tripsDay * (pctOp / 100);
-    const peakRatio = weight > 0 ? (Number(p.peakTrips) || 0) / weight : 1;
-    const offPeakRatio = weight > 0 ? (Number(p.offPeakTrips) || 0) / weight : 1;
-    planOpWeightedDaySum += planOpDay;
-    planOpPeakWeightedDaySum += planOpDay * peakRatio;
-    planOpOffPeakWeightedDaySum += planOpDay * offPeakRatio;
+    const tripsDayVal = Number(p.tripsDay) || 0;
+    planTripsWeekSum += weight;
+    planTripsDaySum += tripsDayVal;
+    planOpTripsDaySum += tripsDayVal * ((Number(p.pctOp) || 0) / 100);
 
     if (!exactRowMap[p.rowMatchKey]) {
       exactRowMap[p.rowMatchKey] = { sumAvailPct: 0, count: 0, sumWeightedAvailPct: 0, sumWeight: 0 };
@@ -617,17 +621,35 @@ window.renderTrendChart = async function (syncTable = true) {
     while (curD && endD && curD <= endD) {
       const dStr = formatTrendDateKey(curD);
       const { isPeak, weekday } = getDateInfo(dStr);
-      if (isPeak) peakWeekdayCounts[weekday]++;
-      else offPeakWeekdayCounts[weekday]++;
-      if ((isPeak && showOnPeak) || (!isPeak && showOffPeak)) {
+      if (isPeak && showOnPeak) {
         weekdayCounts[weekday]++;
+        peakWeekdayCounts[weekday]++;
+      } else if (!isPeak && showOffPeak) {
+        weekdayCounts[weekday]++;
+        offPeakWeekdayCounts[weekday]++;
       }
       curD.setDate(curD.getDate() + 1);
     }
   }
+
   const totalIncludedDays = activeWeekdays.reduce((sum, dKey) => sum + (weekdayCounts[dKey] || 0), 0);
+  const peakIncludedDays = activeWeekdays.reduce((sum, dKey) => sum + (peakWeekdayCounts[dKey] || 0), 0);
+  const offPeakIncludedDays = activeWeekdays.reduce((sum, dKey) => sum + (offPeakWeekdayCounts[dKey] || 0), 0);
   const weeksInSelectedRange =
     activeWeekdays.length > 0 && totalIncludedDays > 0 ? totalIncludedDays / activeWeekdays.length : 1;
+
+  // คำนวณสัดส่วนน้ำหนักสำหรับสูตร Backhaul Opportunity (tripsDay * pctOp / 100) ตามตัวกรองฤดูกาลที่เลือก
+  const selectedPeakDays = showOnPeak ? peakIncludedDays : 0;
+  const selectedOffPeakDays = showOffPeak ? offPeakIncludedDays : 0;
+  const totalPossiblePeakDays = activeWeekdays.reduce((sum, dKey) => sum + (peakWeekdayCounts[dKey] || 0), 0);
+  const totalPossibleOffPeakDays = activeWeekdays.reduce((sum, dKey) => sum + (offPeakWeekdayCounts[dKey] || 0), 0);
+  const activePeakRatio = totalPossiblePeakDays > 0 ? selectedPeakDays / totalPossiblePeakDays : showOnPeak ? 1 : 0;
+  const activeOffPeakRatio =
+    totalPossibleOffPeakDays > 0 ? selectedOffPeakDays / totalPossibleOffPeakDays : showOffPeak ? 1 : 0;
+  const combinedRatio = (activePeakRatio + activeOffPeakRatio) / ((showOnPeak ? 1 : 0) + (showOffPeak ? 1 : 0) || 1);
+  const planTripsWeekWeightedSum = planTripsWeekSum * combinedRatio;
+  const planTripsDayWeightedSum = planTripsDaySum * combinedRatio;
+  const planOpWeightedDaySum = planOpTripsDaySum * combinedRatio;
 
   const timeGroupMap = {};
   const activeWeekSet = new Set();
@@ -666,7 +688,8 @@ window.renderTrendChart = async function (syncTable = true) {
     });
   });
 
-  const calendarWeeksCount = activeWeekSet.size > 0 ? activeWeekSet.size : weeksInSelectedRange;
+  const calendarWeeksCount =
+    trendTableSync?.calendarWeekCount || (activeWeekSet.size > 0 ? activeWeekSet.size : weeksInSelectedRange);
 
   const planByPeriod = aggregateTrendPlanByPeriod(routePlans, {
     startKey: startStr,
@@ -799,49 +822,17 @@ window.renderTrendChart = async function (syncTable = true) {
         })
       : displayKeys;
 
-  let planWeekSum = 0;
-  let planDaySum = 0;
-  activeRoutes.forEach((r) => {
-    const p = r._parsed;
-    if (!p) return;
-    planWeekSum += Number(p.trips) || 0;
-    planDaySum += Number(p.tripsDay) || 0;
-  });
-  const avgWorkingDaysPerWeek = planDaySum > 0 ? planWeekSum / planDaySum : 6;
-
   let volumeAchievement = sumActualPeriod;
   let backhaulOpportunity = sumBackhaulPeriod;
 
   if (selectedTimeframe === 'week') {
-    volumeAchievement = sumActualPeriod / calendarWeeksCount;
+    volumeAchievement = totalIncludedDays > 0 ? planTripsWeekWeightedSum : 0;
     backhaulOpportunity = sumBackhaulPeriod / calendarWeeksCount;
   } else if (selectedTimeframe === 'day') {
-    const workingDaysInRange = calendarWeeksCount * avgWorkingDaysPerWeek;
-    volumeAchievement = workingDaysInRange > 0 ? sumActualPeriod / workingDaysInRange : 0;
-    const selectedPeakDays = showOnPeak
-      ? activeWeekdays.reduce((sum, weekday) => sum + peakWeekdayCounts[weekday], 0)
-      : 0;
-    const selectedOffPeakDays = showOffPeak
-      ? activeWeekdays.reduce((sum, weekday) => sum + offPeakWeekdayCounts[weekday], 0)
-      : 0;
-    const selectedPlanDays = selectedPeakDays + selectedOffPeakDays;
-    const referencePeakDays = activeWeekdays.reduce((sum, weekday) => sum + peakWeekdayCounts[weekday], 0);
-    const referenceOffPeakDays = activeWeekdays.reduce((sum, weekday) => sum + offPeakWeekdayCounts[weekday], 0);
-    const referencePlanDays = referencePeakDays + referenceOffPeakDays;
-    const weightedPlanOp =
-      planOpPeakWeightedDaySum * selectedPeakDays + planOpOffPeakWeightedDaySum * selectedOffPeakDays;
-    const referenceWeightedPlanOp =
-      planOpPeakWeightedDaySum * referencePeakDays + planOpOffPeakWeightedDaySum * referenceOffPeakDays;
-    const combinedRatio =
-      referencePlanDays > 0 && referenceWeightedPlanOp > 0 && selectedPlanDays > 0
-        ? weightedPlanOp / selectedPlanDays / (referenceWeightedPlanOp / referencePlanDays)
-        : 0;
-    backhaulOpportunity =
-      selectedPlanDays > 0 && selectedPlanDays === referencePlanDays
-        ? planOpWeightedDaySum
-        : planOpWeightedDaySum * combinedRatio;
+    volumeAchievement = totalIncludedDays > 0 ? planTripsDayWeightedSum : 0;
+    backhaulOpportunity = totalIncludedDays > 0 ? planOpWeightedDaySum : 0;
   } else if (selectedTimeframe === 'month') {
-    const monthDivisor = activeMonthKeys.length || 1;
+    const monthDivisor = trendTableSync?.periodCounts.all || activeMonthKeys.length || 1;
     volumeAchievement = sumActualPeriod / monthDivisor;
     backhaulOpportunity = sumBackhaulPeriod / monthDivisor;
   }
@@ -866,12 +857,6 @@ window.renderTrendChart = async function (syncTable = true) {
     weekday: 'trips/wk (avg)'
   };
   const volumeUnit = volumeUnitMap[selectedTimeframe] || 'trips';
-  window.currentTrendVolumeSummary = {
-    total: volumeAchievement,
-    available: backhaulOpportunity,
-    unit: volumeUnit
-  };
-  setTableVolumeSummary(volumeAchievement, backhaulOpportunity, volumeUnit);
   const actualDescription = document.getElementById('trend-stat-actual-description');
   if (actualDescription) {
     const descriptionMap = {
@@ -995,10 +980,10 @@ window.renderTrendChart = async function (syncTable = true) {
     window.routeTrendChart = new window.ApexCharts(chartEl, options);
     window.routeTrendChart.render();
   }
-
   if (syncTable) {
     renderTable(window.currentFilteredData);
   }
+  setTableVolumeSummary(volumeAchievement, backhaulOpportunity, volumeUnit);
 };
 
 // 💡 สร้างสะพานเชื่อมให้ HTML ปุ่ม Zoom เข้าถึง Object แผนที่ของ Leaflet ได้
@@ -2520,11 +2505,16 @@ function groupRouteData(filteredData = [], trendSync = null) {
     if (!p) return;
     const routeKey = p.distinctKey;
 
-    const synced = trendSync ? trendSync.getMetrics(p.rowMatchKey, p.fallbackMatchKey) : null;
-    const rowTrips = synced ? synced.trips : p.trips;
-    const rowAvailTrips = synced ? rowTrips * (p.availPct / 100) : p.availTrips;
-    const rowOffPeak = synced ? synced.offPeak : parseNum(row.avg_off_peak || row['Avg Off Peak'], 0);
-    const rowPeak = synced ? synced.peak : parseNum(row.avg_peak || row['Avg Peak'], 0);
+    const synced = trendSync ? trendSync.getMetrics(p.rowMatchKey, p.fallbackMatchKey, p.trips) : null;
+    const isDayTrend = trendSync?.selectedTimeframe === 'day';
+    const rowTrips = isDayTrend ? p.tripsDay : synced ? synced.trips : p.trips;
+    const rowAvailTrips = isDayTrend
+      ? (Number(p.tripsDay) || 0) * ((Number(p.pctOp) || 0) / 100)
+      : synced
+        ? rowTrips * (p.availPct / 100)
+        : p.availTrips;
+    const rowOffPeak = synced ? synced.offPeak : p.offPeakTrips;
+    const rowPeak = synced ? synced.peak : p.peakTrips;
 
     if (!groupedRoutes[routeKey]) {
       groupedRoutes[routeKey] = {
@@ -2560,7 +2550,7 @@ function groupRouteData(filteredData = [], trendSync = null) {
     groupedRoutes[routeKey].sumPct += p.totalPct;
     groupedRoutes[routeKey].vendors.push({
       ...row,
-      _syncMetrics: {
+      _tableMetrics: {
         trips: rowTrips,
         availTrips: rowAvailTrips,
         offPeak: rowOffPeak,
@@ -2572,7 +2562,7 @@ function groupRouteData(filteredData = [], trendSync = null) {
   Object.values(groupedRoutes).forEach((grp) => {
     const count = grp.vendors.length;
     grp.availablePct = Math.max(0, Math.round(100 - (count > 0 ? grp.sumPct / count : 0)));
-    grp.vendors.sort((a, b) => b._syncMetrics.availTrips - a._syncMetrics.availTrips);
+    grp.vendors.sort((a, b) => b._tableMetrics.availTrips - a._tableMetrics.availTrips);
   });
 
   return groupedRoutes;
@@ -2602,7 +2592,15 @@ function renderTable(filteredData = []) {
   if (!tbody) return;
 
   const trendSync = getActiveTrendSyncContext();
-  const groupedRoutes = groupRouteData(filteredData, trendSync);
+  const unitLabel = trendSync?.label || 'Trip/Week';
+  window.currentTableUnitLabel = unitLabel;
+  window.currentTableUnit = trendSync?.unit || 'trips/wk';
+  window.currentTableValueHeader = trendSync?.header || 'Avg Trip/Week';
+  let tableData = filteredData;
+  if (trendSync?.selectedTimeframe === 'year') {
+    tableData = getTrendActiveRoutesAndFilterState('year').activeRoutes;
+  }
+  const groupedRoutes = groupRouteData(tableData, trendSync);
   const routeKeys = Object.keys(groupedRoutes);
 
   const setText = (id, text) => {
@@ -2617,7 +2615,7 @@ function renderTable(filteredData = []) {
     setText('ops-avail-groups', '0');
     setText('ops-unavail-groups', '0');
     setText('ops-avail-pct', '0.0%');
-    setTableVolumeSummary(0, 0, 'trips/wk');
+    setTableVolumeSummary(0, 0, trendSync?.unit || 'trips/wk');
     document.getElementById('table-pagination').innerHTML = '';
     return;
   }
@@ -2650,17 +2648,10 @@ function renderTable(filteredData = []) {
   setText('ops-avail-groups', availRouteGroupsCount.toLocaleString());
   setText('ops-unavail-groups', unavailRouteGroupsCount.toLocaleString());
   setText('ops-avail-pct', `${availPct}%`);
-  const trendContainer = document.getElementById('trend-chart-container');
-  const trendSummary =
-    trendContainer && !trendContainer.classList.contains('hidden') ? window.currentTrendVolumeSummary : null;
-  if (trendSummary) {
-    setTableVolumeSummary(trendSummary.total, trendSummary.available, trendSummary.unit);
-  } else {
-    setTableVolumeSummary(totalTripsSum, totalAvailTripsSum, 'trips/wk');
-  }
+  setTableVolumeSummary(totalTripsSum, totalAvailTripsSum, trendSync?.unit || 'trips/wk');
 
   const tripHeaderHtml = trendSync
-    ? `Sum Trip/Week <span class="block text-[9px] font-semibold text-orange-500 normal-case">(${trendSync.startStr} ~ ${trendSync.endStr})</span>`
+    ? `${escapeHtml(trendSync.header)} <span class="block text-[9px] font-semibold text-orange-500 normal-case">(${escapeHtml(trendSync.startStr)} ~ ${escapeHtml(trendSync.endStr)})</span>`
     : 'Sum Trip/Week';
 
   const columns = ['', 'Route', 'Customer & Item', 'Truck (Type)', 'Carriers', tripHeaderHtml, 'Available Backhaul'];
@@ -2688,6 +2679,8 @@ function renderTablePage() {
   if (currentPage > totalPages) currentPage = 1;
   const startIndex = (currentPage - 1) * PAGE_SIZE;
   const paginatedKeys = routeKeys.slice(startIndex, startIndex + PAGE_SIZE);
+  const rowUnitLabel = escapeHtml(window.currentTableUnitLabel || 'Trip/WK'); // ⬅️ เพิ่มบรรทัดนี้
+  const rowAvailUnit = escapeHtml(window.currentTableUnit || 'trips/wk'); // ⬅️ เพิ่มบรรทัดนี้
 
   let html = '';
   paginatedKeys.forEach((key) => {
@@ -2742,7 +2735,7 @@ function renderTablePage() {
         <td class="p-3 whitespace-nowrap"><div class="font-semibold text-blue-600 dark:text-blue-400">${escapeHtml(grp.truckType)}</div></td>
         <td class="p-3 text-center"><span class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-slate-300 font-extrabold text-[10px] inline-block">${vendorCount}</span></td>
         <td class="p-3 whitespace-nowrap">
-          <div class="font-Sarabun font-bold text-slate-800 dark:text-slate-200">${formatNum(grp.totalTrips)} Trip/WK</div>
+          <div class="font-Sarabun font-bold text-slate-800 dark:text-slate-200">${formatNum(grp.totalTrips)} ${rowUnitLabel}</div>
           <div class="text-[10px] font-Sarabun text-slate-500 dark:text-slate-400 mt-0.5">
             Off: <span class="font-bold text-slate-700 dark:text-slate-300">${formatNum(grp.totalOffPeak)}</span> | On: <span class="font-bold text-slate-700 dark:text-slate-300">${formatNum(grp.totalPeak)}</span>
           </div>
@@ -2750,7 +2743,7 @@ function renderTablePage() {
         <td class="p-3 min-w-[225px]">
           <div class="flex items-center justify-between text-[10px] font-Sarabun font-bold mb-1">
             <span class="text-slate-500">Available:</span>
-            <span class="${color.text}">${grp.availablePct}% <span class="text-slate-400 font-normal">(~${formatNum(grp.totalAvailTrips, 1)} trips/wk)</span></span>
+            <span class="${color.text}">${grp.availablePct}% <span class="text-slate-400 font-normal">(~${formatNum(grp.totalAvailTrips, 1)} ${rowAvailUnit})</span></span>
           </div>
           <div class="w-full bg-slate-200 dark:bg-zinc-800 h-1.5 rounded-full overflow-hidden flex shadow-inner mb-1">
             <div class="bg-blue-500 h-full transition-all" style="width: ${avgBoonrawd}%" title="BRT ${avgBoonrawd}%"></div>
@@ -2780,10 +2773,12 @@ function renderTablePage() {
 }
 
 function buildCarrierDetailsHtml(group) {
+  const unitLabel = escapeHtml(window.currentTableUnitLabel || 'Trip/Wk');
+  const valueHeader = escapeHtml(window.currentTableValueHeader || 'Avg Trip/Week');
   const vendorRows = group.vendors
     .map((vendor) => {
       const parsed = vendor._parsed;
-      const metrics = vendor._syncMetrics;
+      const metrics = vendor._tableMetrics;
       const carrierName = vendor.fwd_agent_desc || '-';
       const outsideRoute = String(vendor.brf_outside_route || '').trim();
       const availablePct = parsed ? parsed.availPct : Math.max(0, 100 - parseNum(vendor.pct_total, 0));
@@ -2838,11 +2833,11 @@ function buildCarrierDetailsHtml(group) {
         <thead class="text-slate-400 dark:text-slate-500 uppercase text-[10px] tracking-wider border-b border-slate-200 dark:border-slate-800">
           <tr>
             <th class="py-2 px-3 font-bold w-1/4">Carrier Name</th>
-            <th class="py-2 px-2 font-bold text-center w-20">Avg Trip</th>
-            <th class="py-2 px-2 font-bold text-center w-20">Off Peak</th>
-            <th class="py-2 px-2 font-bold text-center w-20">Peak</th>
+            <th class="py-2 px-2 font-bold text-center w-20">${valueHeader}</th>
+            <th class="py-2 px-2 font-bold text-center w-20">Off Peak (${unitLabel})</th>
+            <th class="py-2 px-2 font-bold text-center w-20">On Peak (${unitLabel})</th>
             <th class="py-2 px-3 font-bold text-center w-28">Available Capacity</th>
-            <th class="py-2 px-3 font-bold text-center w-28">Available Trips/Wk</th>
+            <th class="py-2 px-3 font-bold text-center w-28">Available ${unitLabel}</th>
             <th class="py-2 px-3 font-bold text-center">Available Proportion</th>
           </tr>
         </thead>

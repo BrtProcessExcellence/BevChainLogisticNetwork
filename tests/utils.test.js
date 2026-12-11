@@ -8,6 +8,7 @@ import {
   generateTrendTimeKeysInRange,
   getFlatTrendBaseline,
   getOriginWorkingDays,
+  getTrendRouteShare,
   getTrendSeasonalAverageSeries,
   getTrendBucketCoverage,
   getTrendIsoWeekNumber,
@@ -58,6 +59,12 @@ describe('Utility Functions', () => {
 });
 
 describe('Trend time helpers', () => {
+  it('splits a shared trend route by planned trip weight without duplicating actuals', () => {
+    expect(getTrendRouteShare(30, 50, 2)).toBe(0.6);
+    expect(getTrendRouteShare(0, 0, 4)).toBe(0.25);
+    expect(getTrendRouteShare(25, 50, 1)).toBe(1);
+  });
+
   it('uses the configured working-day count for every origin site', () => {
     expect(ORIGIN_WORKING_DAYS).toEqual({
       BAB: 5,

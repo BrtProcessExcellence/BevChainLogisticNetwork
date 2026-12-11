@@ -235,6 +235,11 @@ export function getTrendTimeKey(dateKey, timeframe) {
   return timeKey;
 }
 
+export function getTrendRouteShare(weight, totalWeight, routeCount) {
+  if (routeCount <= 1) return 1;
+  return totalWeight > 0 ? Math.max(0, Number(weight) || 0) / totalWeight : 1 / routeCount;
+}
+
 export function getTrendWeekday(dateKey) {
   let cached = weekdayCache.get(dateKey);
   if (cached === undefined) {
