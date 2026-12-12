@@ -103,6 +103,14 @@ window.onTableRowClick = onTableRowClick;
 window.toggleRouteDetail = toggleRouteDetail;
 window.highlightSubconRoute = highlightSubconRoute;
 window.routeTrendChart = null;
+const ON_PEAK_WEEKS = new Set([10, 11, 12, 13, 14, 15, 16]);
+
+function isConfiguredOnPeakWeek(dateOrKeyStr) {
+  const weekNum = getTrendIsoWeekNumber(dateOrKeyStr);
+  return ON_PEAK_WEEKS.has(Number(weekNum));
+}
+
+window.isTrendOnPeakWeek = isConfiguredOnPeakWeek;
 
 function getFullDatasetCalendarDays() {
   const yearKey = String(window.selectedDashYear || new Date().getFullYear()).toLowerCase();
@@ -165,11 +173,7 @@ function getActiveTrendSyncContext() {
   const getDateInfo = (dateStr) => {
     if (!dateInfoCache.has(dateStr)) {
       const isPeak =
-        selectedTimeframe === 'month'
-          ? isTrendOnPeakMonth(dateStr)
-          : typeof window.isTrendOnPeakWeek === 'function'
-            ? window.isTrendOnPeakWeek(dateStr)
-            : isTrendOnPeakWeek(dateStr);
+        typeof window.isTrendOnPeakWeek === 'function' ? window.isTrendOnPeakWeek(dateStr) : isTrendOnPeakWeek(dateStr);
       dateInfoCache.set(dateStr, {
         weekday: getTrendWeekday(dateStr),
         isPeak,
@@ -237,9 +241,30 @@ function getActiveTrendSyncContext() {
     return rawCount;
   };
 
-  const allDivisor = getEffectiveDivisor('all');
-  const peakDivisor = getEffectiveDivisor('peak');
-  const offPeakDivisor = getEffectiveDivisor('offPeak');
+  const activeWeekDataSet = new Set();
+  for (const row of activeRoutes) {
+    const p = row?._parsed;
+    if (!p) continue;
+    const txs = routeTxIndex[p.rowMatchKey] || [];
+    for (const tx of txs) {
+      if (tx.d < startStr || tx.d > endStr) continue;
+      const { weekday, isPeak } = getDateInfo(tx.d);
+      if (!activeWeekdays.includes(weekday) || (isPeak && !showOnPeak) || (!isPeak && !showOffPeak)) continue;
+      if (tx.v > 0) activeWeekDataSet.add(getTrendTimeKey(tx.d, 'week'));
+    }
+  }
+  const syncedWeekDivisor = activeWeekDataSet.size > 0 ? activeWeekDataSet.size : periodSets.weeks.size || 1;
+
+  const getSyncedDivisor = (bucketKey) => {
+    if (selectedTimeframe === 'week') {
+      return syncedWeekDivisor;
+    }
+    return getEffectiveDivisor(bucketKey);
+  };
+
+  const allDivisor = getSyncedDivisor('all');
+  const peakDivisor = getSyncedDivisor('peak');
+  const offPeakDivisor = getSyncedDivisor('offPeak');
 
   const metricsCache = new Map();
   const getMetrics = (rowMatchKey, fallbackMatchKey = '', tripWeight = 0) => {
@@ -285,7 +310,7 @@ function getActiveTrendSyncContext() {
   const unitByTimeframe = {
     day: { unit: 'trips/day', label: 'Trip/Day', header: 'Avg Trip/Day' },
     week: { unit: 'trips/wk', label: 'Trip/Week', header: 'Avg Trip/Week' },
-    month: { unit: 'trips/mo', label: 'Trip/Month', header: 'Avg Trip/Month' },
+    month: { unit: 'trips/month', label: 'Trip/Month', header: 'Avg Trip/Month' },
     year: { unit: 'trips', label: 'Trips (total)', header: 'Total Trips' },
     weekday: { unit: 'trips/wk (avg)', label: 'Trip/Week (avg)', header: 'Avg Trip/Weekday' }
   };
@@ -641,14 +666,11 @@ window.renderTrendChart = async function (syncTable = true) {
     return 0;
   };
 
-  const unitMap = { weekday: 'day', day: 'day', week: 'wk', month: 'mo', year: 'yr' };
+  const unitMap = { weekday: 'day', day: 'day', week: 'wk', month: 'month', year: 'yr' };
   const unitStr = unitMap[selectedTimeframe] || 'wk';
   const chartUnit = `trips/${unitStr}`;
 
   const checkIsPeak = (dateOrKeyStr) => {
-    if (selectedTimeframe === 'month') {
-      return isTrendOnPeakMonth(dateOrKeyStr);
-    }
     if (typeof window.isTrendOnPeakWeek === 'function') {
       return window.isTrendOnPeakWeek(dateOrKeyStr);
     }
@@ -774,12 +796,24 @@ window.renderTrendChart = async function (syncTable = true) {
   let dataBaseline = [];
   const dataOnPeak = [];
   const dataOffPeak = [];
-  const seasonalActualSeries = getTrendSeasonalAverageSeries(
+  let seasonalActualSeries = getTrendSeasonalAverageSeries(
     displayKeys.map((key) => ({
       actual: timeGroupMap[key]?.actual || 0,
       category: planByPeriod[key] ? (checkIsPeak(key) ? 'onPeak' : 'offPeak') : null
     }))
   );
+
+  if (selectedTimeframe === 'week') {
+    const onPeakActiveKeys = displayKeys.filter((key) => checkIsPeak(key) && (timeGroupMap[key]?.actual || 0) > 0);
+    const onPeakSumActual = onPeakActiveKeys.reduce((sum, key) => sum + (timeGroupMap[key]?.actual || 0), 0);
+    const avgOnPeakWeek =
+      onPeakActiveKeys.length > 0 ? Number((onPeakSumActual / onPeakActiveKeys.length).toFixed(2)) : null;
+
+    seasonalActualSeries = {
+      ...seasonalActualSeries,
+      onPeak: displayKeys.map((key) => (checkIsPeak(key) ? avgOnPeakWeek : null))
+    };
+  }
 
   let sumActualPeriod = 0;
   let sumBackhaulPeriod = 0;
@@ -850,7 +884,7 @@ window.renderTrendChart = async function (syncTable = true) {
   const activeMonthKeys =
     selectedTimeframe === 'month'
       ? displayKeys.filter((mKey) => {
-          const isPeakMonth = isTrendOnPeakMonth(mKey);
+          const isPeakMonth = checkIsPeak(`${mKey}-01`);
           return (isPeakMonth && showOnPeak) || (!isPeakMonth && showOffPeak);
         })
       : displayKeys;
@@ -859,7 +893,13 @@ window.renderTrendChart = async function (syncTable = true) {
   let backhaulOpportunity = sumBackhaulPeriod;
 
   if (selectedTimeframe === 'week') {
-    const weekDivisor = effectiveWeeks > 0 ? effectiveWeeks : calendarWeeksCount || 1;
+    const activeDataWeeksCount = displayKeys.filter((k) => (timeGroupMap[k]?.actual || 0) > 0).length;
+    const weekDivisor =
+      activeDataWeeksCount > 0
+        ? activeDataWeeksCount
+        : activeWeekSet.size > 0
+          ? activeWeekSet.size
+          : calendarWeeksCount || 1;
     volumeAchievement = sumActualPeriod / weekDivisor;
     backhaulOpportunity = sumBackhaulPeriod / weekDivisor;
   } else if (selectedTimeframe === 'day') {
@@ -886,7 +926,7 @@ window.renderTrendChart = async function (syncTable = true) {
   const volumeUnitMap = {
     day: 'trips/day',
     week: 'trips/wk',
-    month: 'trips/mo',
+    month: 'trips/month',
     year: 'trips',
     weekday: 'trips/wk (avg)'
   };
@@ -1559,16 +1599,19 @@ function calculateExecAnalytics(routeData) {
     result.totalTripsSum += trips;
     result.totalTripsDaySum += tripsDay;
 
+    const rowUsedTrips = trips - rowActualAvailTrips;
+    const rowUsedTripsDay = tripsDay - rowActualAvailTripsDay;
+
+    result.unavailTripsSum += rowUsedTrips;
+    result.unavailTripsDaySum += rowUsedTripsDay;
+
     if (availPct === 0) {
       result.carrierUnavailableCount++;
-      result.unavailTripsSum += trips;
-      result.unavailTripsDaySum += tripsDay;
     } else {
       result.carrierAvailableCount++;
       result.availTripsSum += rowActualAvailTrips;
       result.availTripsDaySum += rowActualAvailTripsDay;
     }
-
     const distinctKey = p ? p.distinctKey : getDistinctKey(row);
     if (!result.distinctRouteMap[distinctKey]) {
       result.distinctRouteMap[distinctKey] = {
