@@ -173,7 +173,11 @@ function getActiveTrendSyncContext() {
   const getDateInfo = (dateStr) => {
     if (!dateInfoCache.has(dateStr)) {
       const isPeak =
-        typeof window.isTrendOnPeakWeek === 'function' ? window.isTrendOnPeakWeek(dateStr) : isTrendOnPeakWeek(dateStr);
+        selectedTimeframe === 'month'
+          ? isTrendOnPeakMonth(dateStr)
+          : typeof window.isTrendOnPeakWeek === 'function'
+            ? window.isTrendOnPeakWeek(dateStr)
+            : isTrendOnPeakWeek(dateStr);
       dateInfoCache.set(dateStr, {
         weekday: getTrendWeekday(dateStr),
         isPeak,
@@ -242,6 +246,7 @@ function getActiveTrendSyncContext() {
   };
 
   const activeWeekDataSet = new Set();
+  const activeMonthDataSet = new Set();
   for (const row of activeRoutes) {
     const p = row?._parsed;
     if (!p) continue;
@@ -250,14 +255,21 @@ function getActiveTrendSyncContext() {
       if (tx.d < startStr || tx.d > endStr) continue;
       const { weekday, isPeak } = getDateInfo(tx.d);
       if (!activeWeekdays.includes(weekday) || (isPeak && !showOnPeak) || (!isPeak && !showOffPeak)) continue;
-      if (tx.v > 0) activeWeekDataSet.add(getTrendTimeKey(tx.d, 'week'));
+      if (tx.v > 0) {
+        activeWeekDataSet.add(getTrendTimeKey(tx.d, 'week'));
+        activeMonthDataSet.add(getTrendTimeKey(tx.d, 'month'));
+      }
     }
   }
   const syncedWeekDivisor = activeWeekDataSet.size > 0 ? activeWeekDataSet.size : periodSets.weeks.size || 1;
+  const syncedMonthDivisor = activeMonthDataSet.size > 0 ? activeMonthDataSet.size : periodCounts.all || 1;
 
   const getSyncedDivisor = (bucketKey) => {
     if (selectedTimeframe === 'week') {
       return syncedWeekDivisor;
+    }
+    if (selectedTimeframe === 'month') {
+      return syncedMonthDivisor;
     }
     return getEffectiveDivisor(bucketKey);
   };
@@ -312,7 +324,7 @@ function getActiveTrendSyncContext() {
     week: { unit: 'trips/wk', label: 'Trip/Week', header: 'Avg Trip/Week' },
     month: { unit: 'trips/month', label: 'Trip/Month', header: 'Avg Trip/Month' },
     year: { unit: 'trips', label: 'Trips (total)', header: 'Total Trips' },
-    weekday: { unit: 'trips/wk (avg)', label: 'Trip/Week (avg)', header: 'Avg Trip/Weekday' }
+    weekday: { unit: 'trips/wk', label: 'Trip/Week', header: 'Avg Trip/Weekday' }
   };
 
   return {
@@ -671,6 +683,9 @@ window.renderTrendChart = async function (syncTable = true) {
   const chartUnit = `trips/${unitStr}`;
 
   const checkIsPeak = (dateOrKeyStr) => {
+    if (selectedTimeframe === 'month') {
+      return isTrendOnPeakMonth(dateOrKeyStr);
+    }
     if (typeof window.isTrendOnPeakWeek === 'function') {
       return window.isTrendOnPeakWeek(dateOrKeyStr);
     }
@@ -819,7 +834,7 @@ window.renderTrendChart = async function (syncTable = true) {
   let sumBackhaulPeriod = 0;
 
   const supportsPeakSeries = ['day', 'week'].includes(selectedTimeframe);
-  const weekdayDivisor = effectiveWeeks > 0 ? effectiveWeeks : calendarWeeksCount || 1;
+  const weekdayDivisor = effectiveWeeks > 0 ? effectiveWeeks : activeWeekSet.size || calendarWeeksCount || 1;
 
   displayKeys.forEach((key, index) => {
     const stat = timeGroupMap[key] || { actual: 0, backhaul: 0 };
@@ -907,7 +922,13 @@ window.renderTrendChart = async function (syncTable = true) {
     volumeAchievement = sumActualPeriod / dayDivisor;
     backhaulOpportunity = sumBackhaulPeriod / dayDivisor;
   } else if (selectedTimeframe === 'month') {
-    const monthDivisor = trendTableSync?.periodCounts.all || activeMonthKeys.length || 1;
+    const activeDataMonthsCount = displayKeys.filter(
+      (k) => (timeGroupMap[k]?.actual || 0) > 0 || (timeGroupMap[k]?.backhaul || 0) > 0
+    ).length;
+    const monthDivisor =
+      activeDataMonthsCount > 0
+        ? activeDataMonthsCount
+        : trendTableSync?.periodCounts.all || activeMonthKeys.length || 1;
     volumeAchievement = sumActualPeriod / monthDivisor;
     backhaulOpportunity = sumBackhaulPeriod / monthDivisor;
   }
@@ -928,7 +949,7 @@ window.renderTrendChart = async function (syncTable = true) {
     week: 'trips/wk',
     month: 'trips/month',
     year: 'trips',
-    weekday: 'trips/wk (avg)'
+    weekday: 'trips/wk'
   };
   const volumeUnit = volumeUnitMap[selectedTimeframe] || 'trips';
   const actualDescription = document.getElementById('trend-stat-actual-description');
