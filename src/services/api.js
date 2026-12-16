@@ -260,7 +260,7 @@ export async function fetchRouteDailyTransactions() {
       let useCompactView = true;
 
       const fetchPage = async (fromOffset, batchLimit, compact) => {
-        const targetRelation = compact ? 'mv_route_daily_compact' : API_CONFIG.TABLES.DAILY_TRANSACTIONS;
+        const targetRelation = compact ? 'v_route_daily_compact' : API_CONFIG.TABLES.DAILY_TRANSACTIONS;
         const targetColumns = compact
           ? 'row_match_key,transaction_date,actual_trips'
           : 'origin,customer_name,customer_type,product_category,province,zone,truck_type,fwd_agent_desc,ship_to_desc,transaction_date,actual_trips';

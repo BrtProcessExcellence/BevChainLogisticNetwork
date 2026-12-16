@@ -1,6 +1,7 @@
 import { supabase } from '../lib/supabase.js';
 
 let isDashboardInitialized = false;
+let isAuthorizing = false;
 
 // 💡 โลโก้ Microsoft
 const MS_ICON_SVG = `
@@ -52,6 +53,27 @@ export async function signInWithMicrosoft() {
   }
 }
 
+async function isEmailAuthorized(email) {
+  const cleanEmail = String(email || '')
+    .trim()
+    .toLowerCase();
+  if (!cleanEmail) return false;
+
+  const { data, error } = await supabase
+    .from('allowed_users')
+    .select('email, is_active, role')
+    .eq('email', cleanEmail)
+    .eq('is_active', true)
+    .maybeSingle();
+
+  if (error) {
+    console.error('[AUTH] Failed to verify whitelist:', error);
+    return false;
+  }
+
+  return Boolean(data);
+}
+
 export function updateUserProfileUI(user) {
   if (!user) return;
 
@@ -88,45 +110,71 @@ export function updateUserProfileUI(user) {
 }
 
 export async function handleUserAuthenticated(user) {
-  if (!user) return;
+  if (!user || isAuthorizing) return;
 
-  console.log('[AUTH] User authenticated:', user.email);
-
-  const loginScreen = document.getElementById('login-screen');
-  const app = document.getElementById('main-app');
-
-  if (loginScreen) {
-    loginScreen.classList.add('hidden', 'opacity-0', 'pointer-events-none');
-    loginScreen.style.display = 'none';
-  }
-
-  if (app) {
-    app.classList.remove('hidden', 'opacity-0', 'pointer-events-none');
-    app.style.display = 'flex';
-  }
-
-  updateUserProfileUI(user);
-
-  if (isDashboardInitialized) {
-    console.log('[AUTH] Dashboard initialization skipped');
-    return;
-  }
-
-  isDashboardInitialized = true;
-  console.log('[AUTH] Dashboard initialization started');
+  isAuthorizing = true;
+  setLoginButtonState('loading');
 
   try {
-    if (typeof window.initAppAfterLogin === 'function') {
-      await window.initAppAfterLogin();
-    }
-    console.log('[AUTH] Dashboard initialization completed');
-  } catch (err) {
-    isDashboardInitialized = false;
-    console.error('[AUTH] Dashboard initialization failed:', err);
-  }
+    const userEmail = user.email || user.user_metadata?.email || '';
+    const authorized = await isEmailAuthorized(userEmail);
 
-  if (window.location.search.includes('code=') || window.location.hash.includes('access_token=')) {
-    window.history.replaceState({}, document.title, window.location.pathname);
+    if (!authorized) {
+      console.warn('[AUTH] Unauthorized email blocked:', userEmail);
+      await supabase.auth.signOut();
+      isDashboardInitialized = false;
+
+      if (window.location.search.includes('code=') || window.location.hash.includes('access_token=')) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
+
+      showLoginScreen();
+      if (typeof window.showToast === 'function') {
+        window.showToast(`⚠️ อีเมล ${userEmail || 'นี้'} ไม่มีสิทธิ์เข้าใช้งานระบบ กรุณาติดต่อผู้ดูแลระบบ`);
+      }
+      return;
+    }
+
+    console.log('[AUTH] User authenticated & authorized:', userEmail);
+
+    const loginScreen = document.getElementById('login-screen');
+    const app = document.getElementById('main-app');
+
+    if (loginScreen) {
+      loginScreen.classList.add('hidden', 'opacity-0', 'pointer-events-none');
+      loginScreen.style.display = 'none';
+    }
+
+    if (app) {
+      app.classList.remove('hidden', 'opacity-0', 'pointer-events-none');
+      app.style.display = 'flex';
+    }
+
+    updateUserProfileUI(user);
+
+    if (isDashboardInitialized) {
+      console.log('[AUTH] Dashboard initialization skipped');
+      return;
+    }
+
+    isDashboardInitialized = true;
+    console.log('[AUTH] Dashboard initialization started');
+
+    try {
+      if (typeof window.initAppAfterLogin === 'function') {
+        await window.initAppAfterLogin();
+      }
+      console.log('[AUTH] Dashboard initialization completed');
+    } catch (err) {
+      isDashboardInitialized = false;
+      console.error('[AUTH] Dashboard initialization failed:', err);
+    }
+
+    if (window.location.search.includes('code=') || window.location.hash.includes('access_token=')) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+  } finally {
+    isAuthorizing = false;
   }
 }
 
@@ -148,6 +196,7 @@ export function showLoginScreen() {
 
 export async function signOutUser() {
   await supabase.auth.signOut();
+  isDashboardInitialized = false;
 
   window.globalRouteSheetData = [];
   if (typeof window.currentFilteredData !== 'undefined') window.currentFilteredData = [];
@@ -179,6 +228,7 @@ export async function initializeAuthSession() {
     if (session?.user) {
       await handleUserAuthenticated(session.user);
     } else if (event === 'SIGNED_OUT') {
+      isDashboardInitialized = false;
       showLoginScreen();
     } else if (!isOAuthRedirect) {
       showLoginScreen();
